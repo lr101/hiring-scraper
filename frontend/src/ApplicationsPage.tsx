@@ -124,9 +124,10 @@ export default function ApplicationsPage() {
   })
   const page = list.data
   const rows = page?.items ?? []
-  const lastCounts = useRef<{ key: string; counts: JourneyPage['counts'] } | null>(null)
+  const lastCounts = useRef<{ key: string; counts: JourneyPage['counts']; needsYou?: number } | null>(null)
   const countsKey = `${profileKey}|${search}`
-  if (page?.counts) lastCounts.current = { key: countsKey, counts: page.counts }
+  if (page?.counts) lastCounts.current = { key: countsKey, counts: page.counts, needsYou: page.needs_you_count }
+  const needsYou = lastCounts.current?.key === countsKey ? lastCounts.current.needsYou : undefined
   const counts = page?.counts ?? (lastCounts.current?.key === countsKey ? lastCounts.current.counts : undefined)
   useEffect(() => { setBusy(rows.some(rowIsBusy) || page?.matching_pending === true) }, [rows, page?.matching_pending])
 
@@ -311,7 +312,7 @@ export default function ApplicationsPage() {
         <header className="journey2-toolbar">
           <nav className="journey2-tabs" aria-label="Filter by stage">
             {journeyBuckets.map(item => {
-              const count = bucketCount(item.key, counts)
+              const count = bucketCount(item.key, counts, needsYou)
               return <button key={item.key} type="button" aria-pressed={bucket === item.key}
                 className={bucket === item.key ? 'is-active' : ''}
                 onMouseEnter={() => warmBucket(item.key)} onFocus={() => warmBucket(item.key)}
@@ -368,7 +369,7 @@ export default function ApplicationsPage() {
                 <button type="button" className="journey2-link" onClick={() => void list.refresh()}>Try again</button>
               </div>
                 : !rows.length ? <div className="journey2-empty-list">
-                  <p>{search ? `Nothing matches “${search}”.` : 'Nothing here.'}</p>
+                  <p>{search ? `Nothing matches “${search}”.` : bucket === 'needs-you' ? 'Auto-apply is not waiting for you.' : 'Nothing here.'}</p>
                   {bucket === 'review' && !search && <a href="/discover?view=jobs">Find roles →</a>}
                 </div>
                   : <ol ref={listRef} className="journey2-rows">

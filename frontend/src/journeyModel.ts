@@ -1,9 +1,10 @@
 import type { Application, ApplicationStatus } from './applications'
 
-export type BucketKey = 'review' | 'to-apply' | 'applied' | 'interview' | 'offer' | 'archive' | 'all'
+export type BucketKey = 'review' | 'needs-you' | 'to-apply' | 'applied' | 'interview' | 'offer' | 'archive' | 'all'
 
 export const journeyBuckets: ReadonlyArray<{ key: BucketKey; label: string; statuses: ApplicationStatus[] }> = [
   { key: 'review', label: 'To review', statuses: ['new'] },
+  { key: 'needs-you', label: 'Needs you', statuses: ['new', 'open', 'in_gots_hand'] },
   { key: 'to-apply', label: 'To apply', statuses: ['open', 'in_gots_hand'] },
   { key: 'applied', label: 'Applied', statuses: ['waiting_for_reply', 'automated_application'] },
   { key: 'interview', label: 'Interview', statuses: ['interview'] },
@@ -24,6 +25,7 @@ export const stageChoices: ReadonlyArray<{ value: ApplicationStatus; label: stri
 
 export const bucketHelp: Record<BucketKey, string> = {
   review: 'Jobs Radius found that match your profile, plus any auto-apply items needing approval or manual intervention. Move the ones you want to apply to into To apply, swipe left on the rest.',
+  'needs-you': 'Jobs auto-apply could not finish alone: approve them, confirm a send or apply yourself. They are also in To review or To apply.',
   'to-apply': 'Jobs you want to apply to. Prepare documents, then mark them as applied once you have sent them.',
   applied: 'Applications you or auto-apply sent. Interview and rejection emails from the employer can move them on.',
   interview: 'You have been invited to talk. Move a job to Offer or Rejected when you hear back.',
@@ -94,7 +96,7 @@ export function bucketFor(key: string | null | undefined) {
 }
 
 export function bucketOfStatus(status: ApplicationStatus): BucketKey {
-  return journeyBuckets.find(bucket => bucket.statuses.includes(status))?.key ?? 'all'
+  return journeyBuckets.find(bucket => bucket.key !== 'needs-you' && bucket.statuses.includes(status))?.key ?? 'all'
 }
 
 export function readBucket(params: URLSearchParams): BucketKey {
@@ -107,7 +109,9 @@ export function readBucket(params: URLSearchParams): BucketKey {
   return first && stageLabels[first] ? bucketOfStatus(first) : 'review'
 }
 
-export function bucketCount(key: BucketKey, counts: Partial<Record<ApplicationStatus, number>> | undefined) {
+export function bucketCount(key: BucketKey, counts: Partial<Record<ApplicationStatus, number>> | undefined,
+  needsYou?: number) {
+  if (key === 'needs-you') return needsYou ?? null
   if (!counts) return null
   const bucket = bucketFor(key)!
   const statuses = bucket.statuses.length ? bucket.statuses : Object.keys(counts) as ApplicationStatus[]
@@ -155,6 +159,7 @@ export type JourneyRow = {
 
 export type JourneyPage = {
   items: JourneyRow[]; total: number; counts: Record<ApplicationStatus, number>
+  needs_you_count?: number
   matching_pending?: boolean; analysis_backlog?: number
   stale_documents?: { stale_count: number; in_progress_count: number; hand_edited_count: number }
 }
@@ -239,6 +244,7 @@ export function journeyListUrl(api: string, profileKey: string, bucket: BucketKe
     profile_ids: profileKey, statuses: statuses.length ? statuses.join(',') : 'all', sort,
     offset: String(offset), limit: String(limit),
   })
+  if (bucket === 'needs-you') query.set('needs_you', 'true')
   if (search) query.set('q', search)
   return `${api}/api/v1/applications?${query}`
 }
@@ -260,7 +266,10 @@ export function applyStageToPage(page: JourneyPage, statuses: readonly Applicati
   const items = stays
     ? page.items.map((row, rowIndex) => rowIndex === index ? { ...row, application, stage_reason: ownStageReason(application) } : row)
     : page.items.filter((_, rowIndex) => rowIndex !== index)
-  return { ...page, items, counts, total: stays ? page.total : Math.max(0, page.total - 1) }
+  const handled = page.needs_you_count !== undefined && page.items[index].auto_application?.needs_you
+    && PRE_APPLY_STAGES.has(before) && !PRE_APPLY_STAGES.has(application.status)
+  const needsYou = handled ? { needs_you_count: Math.max(0, page.needs_you_count! - 1) } : {}
+  return { ...page, ...needsYou, items, counts, total: stays ? page.total : Math.max(0, page.total - 1) }
 }
 
 export function ownStageReason(application: Application): StageReason {

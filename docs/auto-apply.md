@@ -38,6 +38,7 @@ Auto-apply starts disabled and in dry run. Configure it under **Settings → Aut
 re-checks call it. A job must be active, unexpired, not on LinkedIn, freshly scored
 (current `score_version`, no pending rematch), eligible (never `match_tier = 'unlikely'`,
 `eligible = false`, or unverified language/work-authorization gates) and inside the score band.
+A job lifted by a boosted profile language must also reach the minimum score without the boost.
 It must also pass the duplicate and activity rules above. Live email and
 autonomous websites also need a fresh sheet. Both also need room under the daily limit.
 
@@ -122,6 +123,11 @@ such as Claude, prepare one at a time. `RADIUS_PREPARATION_LANES=1` turns the se
 
 ### Recovering applications in Needs manual
 
+An application waiting for you keeps its Journey entry when the job's match score changes. The queue
+sweep restores a missing entry while the job is open. Closed and expired jobs leave the list and are not
+reported in the digest.
+
+The **Needs you** tab in Journey collects every application that waits for you, including failed and unconfirmed sends.
 Applications that need manual intervention appear in **Journey → To review** with an **Auto-apply: needs you**
 (or **Auto-apply: approve** / **Auto-apply: check send**) badge. Open the role in Journey to inspect the
 blocker, preview or download the prepared PDFs, re-check or re-render the application, mark it as sent,

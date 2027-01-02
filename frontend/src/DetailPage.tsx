@@ -245,6 +245,7 @@ function CompanyPage({ company, profileId, onApplicationSaved }: {
     onlyfy: 'Company hiring page',
     schema_org: 'Company job page', html_jobs: 'Company job page', external_html: 'Public job page',
     browser_html: 'JavaScript job page', rss: 'RSS / Atom job feed',
+    germantechjobs: 'GermanTechJobs job board', arbeitnow: 'Arbeitnow job board',
     arbeitsagentur: 'Bundesagentur für Arbeit job listing',
   }
   const feedStatusLabels: Record<string, string> = {

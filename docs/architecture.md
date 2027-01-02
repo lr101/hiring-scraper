@@ -4,7 +4,9 @@ PostgreSQL with PostGIS and pgvector stores inventory, profile data, work queues
 
 ## Invariants
 
-- **Closure only after complete scans.** A job closes only when two consecutive complete scans omit it. Failed, blocked, partial, rolling or geographically
+- **Closure only after complete scans.** A job closes only when two consecutive complete scans omit it and at least
+  `JOB_CLOSE_MIN_MISSING_HOURS` (default 48) passed since the first miss, so a fast scan cadence cannot close a job within hours.
+  A feed with a missed job is read in full instead of with a conditional request. Failed, blocked, partial, rolling or geographically
   filtered reads never close jobs. A reappearing job reopens the same record.
 - **Untrusted URLs.** Source URLs are restricted to public HTTP(S) hosts; each
   redirect is rechecked, and response size, redirects, time and request counts are bounded.
@@ -40,6 +42,9 @@ Several processes write to the same PostgreSQL database. Keep these rules when a
   commit. It drops caches whose inputs changed and queues rematching. Undeclared tracked
   writes fail tests (strict mode) and log an error in production.
 
+- The matcher may remove automatic To review entries only through `applications.removable_review_entry()`.
+  It keeps jobs auto-apply still needs the applicant for. An entry also stays while its new analysis or score is pending.
+
 - Queue derived work in the transaction that changes its inputs. Keep the last usable result until its replacement is ready. Pair evidence belongs to one exact analysis revision. A stale explanation must never describe a different stored score.
 - Compute outside transactions. Before publishing, verify source revisions and lease ownership. Hold jobs in ID order, then profiles, then derived rows. If an edit wins, retry from current inputs.
 - A preparation worker must verify the task ID and lease token. Preserve concurrent edits as separate drafts. Cache a PDF only for the document version, template and portrait that produced it.
@@ -56,6 +61,19 @@ Several processes write to the same PostgreSQL database. Keep these rules when a
 
 - Bound browser slots per process and parser work per page. Treat truncated input as partial. On shutdown, stop claiming work and let expired leases recover unfinished tasks. Interactive Apply Prep and autonomous website Auto-apply share the bounded `agent-browser` CDP backend and per-session daemon teardown documented in [auto-apply](auto-apply.md#browser-automation-backend-agent-browser-over-cdp).
 
+## Websites of employers found in job postings
+
+Every posting that names an employer creates or reuses a company. An employer without a website is
+queued when one of its postings contains a company email or link, or when a web search key is set
+(`TAVILY_API_KEY` or `BRAVE_SEARCH_API_KEY`). The discovery worker then reads the employer's recent
+active postings (`hiring_scraper/app/employer_leads.py`) and checks each lead against the site itself. A domain
+found in a posting also counts when it resembles the company name and its own imprint names exactly that legal
+entity as operator. Two different verified domains leave the company unresolved. Recruitment-agency postings, free email
+providers, job boards and application systems are never used as leads.
+
+Once a website is saved, normal career discovery crawls it and registers its job feed. The worker
+alternates between these employers and mapped companies. It tries each company up to three times.
+
 ## Workday feeds
 
 `hiring_scraper/workday.py` reads a Workday board's public search, limited to Germany when the
@@ -63,6 +81,12 @@ board offers that filter, up to `WORKDAY_PAGE_LIMIT` pages (default 25) of 20 jo
 full descriptions for a bounded number of jobs. All `*.myworkdayjobs.com` hosts share one pace and one
 `Retry-After`. Filtered reads are `windowed`; a job missing from one closes only after Workday
 reports it gone in two scans. Only a full unfiltered read can close jobs by omission.
+
+## Arbeitsagentur feeds
+
+Searches are always `windowed`, so omission proves nothing. Each scan asks the source about up to 10 open
+Journey jobs its searches did not return. A 404 or 410 counts as a miss, but only while a job from the
+current results still loads. Jobs outside Journey are not checked.
 
 ## softgarden, SuccessFactors and onlyfy feeds
 
@@ -80,6 +104,20 @@ reports it gone in two scans. Only a full unfiltered read can close jobs by omis
   onlyfy reports. Full descriptions are loaded for a bounded number of jobs per scan.
 
 Discovery recognises these sites on employer domains too, and drops the HTML pages their feed covers.
+
+## Job boards for all of Germany
+
+`hiring_scraper/app/default_job_feeds.json` lists boards that every installation reads. Their postings name an
+employer, so the employer's own website and feed are looked up as described above. A board read is a window, so a
+posting that is no longer listed is not treated as closed. A scan adds at most 500 new postings and leaves the rest
+to later scans, which bounds the ingestion transaction.
+
+- **GermanTechJobs** (`hiring_scraper/germantechjobs.py`): one RSS file of about 14 MB with the newest 2,000 postings,
+  read up to 30 MB. Job, employer and salary come from the title. The feed states no workplace, so it is taken from a
+  city at the end of the title or from the posting page, for at most 100 postings per scan. Unread postings count as
+  "workplace unknown". While some are unread, the feed's `ETag` is not stored, so the next scan continues. The feed renews its dates almost daily, so the first date seen is kept.
+- **Arbeitnow** (`hiring_scraper/arbeitnow.py`): the newest 10 pages of the public API. Sister sites abroad and
+  postings without a recognisable German workplace are left out.
 
 ## HTML posting feeds
 
@@ -100,6 +138,8 @@ Two or more distinct job URLs always make a **listing**; URL routes never decide
   counts a missing job only if its `source_page_url` is unset or equals (canonically)
   the feed URL or the scan's final URL. Feed scans record the stable feed URL (not a
   redirect target, which can carry per-request session ids) as each job's source.
+- **Gone postings.** When the feed is itself a vacancy's page and is paused after repeated 404 or 410
+  replies, that vacancy closes. Jobs that a gone listing linked to stay open.
 - **Cadence.** When a scan's content shows a single posting, the read is an expected
   partial one: the feed stays `incomplete`, closes nothing and is rescanned on the
   normal schedule instead of the hourly partial-read retry, including after a 304 reply.

@@ -646,7 +646,7 @@ def expiry(job):
     if isinstance(value, str):
         try:
             parsed = datetime.fromisoformat(value.replace('Z', '+00:00'))
-            if len(value) == 10:
+            if len(value) == 10 or parsed.time() == time.min:
                 parsed = datetime.combine(parsed.date(), time.max)
             parsed = parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed
             expired = parsed < datetime.now(timezone.utc)

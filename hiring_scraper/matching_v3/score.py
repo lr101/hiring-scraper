@@ -8,6 +8,7 @@ from typing import Any
 from hiring_scraper.matching import job_city_vote_results, plain_text
 from hiring_scraper.gates import evaluate_gates
 from hiring_scraper.gates.excluded_title import excluded_term_matches
+from hiring_scraper.gates.language_boost import boosted_language_request
 from hiring_scraper.matching_v3 import weights as W
 from hiring_scraper.matching_v3.evidence import EDUCATION_UNIT_SOURCES, GATED_KINDS, is_soft_requirement
 
@@ -405,6 +406,7 @@ def _unscorable_result(job: dict, profile: dict, enriched: dict, gate_result: di
 FEEDBACK_MAX_POINTS = 6.0
 FEEDBACK_SIGNAL = 'feedback:journey'
 MUST_GAP_SIGNAL = 'penalty:must_requirement_gaps'
+LANGUAGE_BOOST_SIGNAL = 'bonus:language_boost'
 _POST_CALIBRATION_SIGNALS = frozenset({'local_context:afd_vote_share', FEEDBACK_SIGNAL})
 
 
@@ -416,6 +418,10 @@ def clamp_feedback_points(value) -> float:
     if not math.isfinite(points):
         return 0.0
     return round(max(-FEEDBACK_MAX_POINTS, min(FEEDBACK_MAX_POINTS, points)), 2)
+
+
+def language_boosted_score(fit_score: int) -> int:
+    return int(round(W.LANGUAGE_BOOST_FLOOR + fit_score * (100 - W.LANGUAGE_BOOST_FLOOR) / 100))
 
 
 def match_job_v3(
@@ -537,6 +543,17 @@ def match_job_v3(
                                    + local['score_adjustment'] + feedback))))
 
     eligible = bool(gate_result['eligible'])
+    fit_score = score
+    boost = (boosted_language_request(job, profile.get('boosted_languages') or [], gate_result['parsed_texts'])
+             if eligible else None)
+    if boost is not None:
+        score = language_boosted_score(fit_score)
+        explanation.append({
+            'signal': LANGUAGE_BOOST_SIGNAL, 'contribution': float(score - fit_score),
+            'detail': f'Asks for {boost["language"]}, which you boost in your profile (score without the boost: {fit_score})',
+            'job_quote': boost['job_quote'], 'profile_source': 'profile.boosted_languages',
+            'profile_quote': boost['language'],
+        })
     conflicts = [item['detail'] for item in gate_result['hard_fails']]
     qualification_review = [{
         'kind': row.get('kind', 'education'), 'gate': 'qualification', 'status': 'unknown',
@@ -558,15 +575,16 @@ def match_job_v3(
     mandatory_review = bool(gate_result['authorization_review'] or qualification_review)
     hard_review = bool(language_review or mandatory_review or coverage['substantial_gaps']
                        or gate_result['location']['status'] == 'unknown')
-    if not eligible or score < W.TIER_POSSIBLE_MIN:
+    if not eligible or (fit_score < W.TIER_POSSIBLE_MIN and boost is None):
         fit_tier = 'unlikely'
-    elif score >= W.TIER_RECOMMENDED_MIN and not hard_review:
+    elif fit_score >= W.TIER_RECOMMENDED_MIN and not hard_review:
         fit_tier = 'recommended'
     else:
         fit_tier = 'possible'
     label = ('Preference conflict' if not eligible else 'Strong overlap' if fit_tier == 'recommended'
              else 'Strong overlap (verify requirements)'
-             if score >= W.TIER_RECOMMENDED_MIN and not coverage['substantial_gaps']
+             if fit_score >= W.TIER_RECOMMENDED_MIN and not coverage['substantial_gaps']
+             else f'Asks for {boost["language"]}' if boost is not None
              else 'Some overlap' if score >= W.TIER_POSSIBLE_MIN else 'Little evidence of a match')
 
     def observation(row: dict) -> dict[str, Any]:
@@ -593,6 +611,7 @@ def match_job_v3(
     positive = sorted((entry for entry in explanation if entry['contribution'] > 0.5), key=lambda e: -e['contribution'])
     return {
         'score': score,
+        **({'fit_score': fit_score} if boost is not None else {}),
         'eligible': eligible,
         'pending': False,
         'uncertain': bool(unknowns or soft_conflicts),

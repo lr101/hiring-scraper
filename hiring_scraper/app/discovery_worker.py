@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import itertools
 import logging
 import hashlib
 import os
@@ -19,7 +20,7 @@ from sqlalchemy.exc import DBAPIError, TimeoutError as DatabasePoolTimeout
 from sqlalchemy.orm import selectinload, undefer
 
 from hiring_scraper.app.applications import (
-    MISSING_COMPLETE_SCANS_TO_CLOSE, close_job_applications, reopen_job_applications,
+    close_job_applications, record_missing_scan, reopen_job_applications,
 )
 from hiring_scraper.app.board_scope import resolve_german_city_centroid
 from hiring_scraper.app import source_changes
@@ -44,11 +45,12 @@ from hiring_scraper.app.models import (
 from hiring_scraper.app.job_search import (
     ProfileIndexChanged, refresh_application_matches_for_jobs,
 )
+from hiring_scraper.app.employer_leads import employer_leads
 from hiring_scraper.app.employers import EmployerUpsertDeferred
 from hiring_scraper.discovery import discover, trusted_html_jobs, trusted_html_source
 from hiring_scraper.feed_pages import HTML_PROVIDER_FAMILY, PAGINATED_KEY, page_keys, page_owns_job
 from hiring_scraper.http import Client
-from hiring_scraper.crawl_policy import ORIGIN_PACER
+from hiring_scraper.crawl_policy import HOMEPAGE_RESOLUTION_MAX_ATTEMPTS, ORIGIN_PACER
 from hiring_scraper.app.worker_lifecycle import Backoff, LeaseHeartbeat, install_stop_handlers
 from hiring_scraper.location_discovery import (
     LocationSearchCancelled,
@@ -63,8 +65,6 @@ IDLE_POLL_MAX_SECONDS = max(POLL_SECONDS, int(os.getenv("CAREER_DISCOVERY_IDLE_P
 INTERVAL_DAYS = max(1, int(os.getenv("CAREER_DISCOVERY_INTERVAL_DAYS", "30")))
 LEASE_MINUTES = max(5, int(os.getenv("CAREER_DISCOVERY_LEASE_MINUTES", "30")))
 HOMEPAGE_RESOLUTION_LEASE_MINUTES = max(5, int(os.getenv("HOMEPAGE_RESOLUTION_LEASE_MINUTES", "15")))
-HOMEPAGE_RESOLUTION_MAX_ATTEMPTS = min(
-    3, max(1, int(os.getenv("HOMEPAGE_RESOLUTION_MAX_ATTEMPTS", "3"))))
 LOCATION_SCAN_MAX_ATTEMPTS = 3
 NATIONAL_MAP_INTERVAL_SECONDS = max(60, int(os.getenv('NATIONAL_MAP_INTERVAL_SECONDS','300')))
 NATIONAL_FIRST_CRAWL_SPREAD_SECONDS = 300
@@ -269,10 +269,11 @@ def _national_first_crawl_due(job_id: int, company_id: int, now: datetime) -> da
 
 
 HOMEPAGE_CLAIM_WINDOW = 100
+EMPLOYER_POSTINGS_READ = 20
 _HOMEPAGE_RESOLUTION_SQL = """
 WITH due AS MATERIALIZED (
   SELECT c.id FROM companies c
-   WHERE c.website_url IS NULL AND c.homepage_source_tags IS NOT NULL
+   WHERE c.website_url IS NULL AND c.{evidence} IS NOT NULL
      AND c.homepage_resolution_next_at <= :now
      AND c.homepage_resolution_attempts < :max_attempts
      AND (c.homepage_resolution_lease_until IS NULL OR c.homepage_resolution_lease_until < :now)
@@ -286,13 +287,22 @@ SELECT c.id FROM due JOIN companies c ON c.id = due.id
  LIMIT 1
  FOR UPDATE OF c SKIP LOCKED
 """
+_HOMEPAGE_QUEUES = {
+    "postings": _HOMEPAGE_RESOLUTION_SQL.format(evidence="posting_evidence_at"),
+    "map": _HOMEPAGE_RESOLUTION_SQL.format(evidence="homepage_source_tags"),
+}
+_HOMEPAGE_TURNS = itertools.cycle(("postings", "map"))
 
 
 def _claim_due_homepage_resolution(now=None) -> tuple[int, int, str] | None:
     now = now or utcnow()
+    first = next(_HOMEPAGE_TURNS)
     with SessionLocal.begin() as session:
-        company_id = session.scalar(text(_HOMEPAGE_RESOLUTION_SQL), {
-            "now": now, "max_attempts": HOMEPAGE_RESOLUTION_MAX_ATTEMPTS, "window": HOMEPAGE_CLAIM_WINDOW})
+        parameters = {"now": now, "max_attempts": HOMEPAGE_RESOLUTION_MAX_ATTEMPTS, "window": HOMEPAGE_CLAIM_WINDOW}
+        for queue in (first, "map" if first == "postings" else "postings"):
+            company_id = session.scalar(text(_HOMEPAGE_QUEUES[queue]), parameters)
+            if company_id is not None:
+                break
         company = session.get(Company, company_id) if company_id is not None else None
         if company is None:
             return None
@@ -302,54 +312,100 @@ def _claim_due_homepage_resolution(now=None) -> tuple[int, int, str] | None:
         return company.id, company.homepage_resolution_attempts, company.homepage_resolution_token
 
 
+def _employer_postings(session, company_id: int) -> list[dict]:
+    jobs = session.scalars(select(Job).options(selectinload(Job.locations)).where(
+        Job.employer_company_id == company_id, Job.is_active.is_(True),
+    ).order_by(Job.id.desc()).limit(EMPLOYER_POSTINGS_READ)).all()
+    return [{"description": job.description, "raw_metadata": job.raw_metadata,
+             "locations": [location.label for location in job.locations]} for job in jobs]
+
+
+def _homepage_candidate(company: Company, postings: list[dict]) -> dict:
+    leads = employer_leads(company.name, postings)
+    workplace = {"addr:city": leads.city, "addr:postcode": leads.postcode}
+    tags = {key: value for key, value in workplace.items() if value}
+    tags.update(company.homepage_source_tags or {})
+    if leads.emails:
+        tags["posting:email"] = ", ".join(leads.emails)
+    return {
+        "source_id": company.source_id, "name": company.name, "category": company.category,
+        "latitude": company.latitude, "longitude": company.longitude,
+        "tags": tags, "posting_leads": leads.urls,
+        "known_from_postings": company.posting_evidence_at is not None,
+    }
+
+
 def _process_homepage_resolution(claim: tuple[int, int, str]) -> bool:
     company_id, attempt, token = claim
     with SessionLocal() as session:
         company = session.get(Company, company_id)
-        if (company is None or company.website_url or not company.homepage_source_tags or
+        if (company is None or company.website_url or
+                not (company.homepage_source_tags or company.posting_evidence_at) or
                 company.homepage_resolution_attempts != attempt or
                 company.homepage_resolution_token != token):
             return True
-        candidate = {
-            "source_id": company.source_id, "name": company.name, "category": company.category,
-            "latitude": company.latitude, "longitude": company.longitude,
-            "tags": dict(company.homepage_source_tags),
-        }
+        evidence_at = company.posting_evidence_at
+        candidate = _homepage_candidate(
+            company, _employer_postings(session, company_id) if evidence_at is not None else [])
         search_area_hint = company.state
+    has_lead = bool(candidate["posting_leads"] or candidate["tags"].get("email") or
+                    candidate["tags"].get("contact:email"))
+    checkable = has_lead or configured_website_search() is not None
     error = None
-    try:
-        resolve_missing_company_websites([candidate], search_area_hint=search_area_hint,
-                                         max_companies=1, max_searches=3, max_requests=8)
-    except Exception as failure:
-        error = failure
-        LOG.warning("missing homepage resolution failed company_id=%s attempt=%s: %s",
-                    company_id, attempt, failure)
+    if checkable:
+        try:
+            resolve_missing_company_websites([candidate], search_area_hint=search_area_hint,
+                                             max_companies=1, max_searches=3,
+                                             max_requests=8 + 4 * len(candidate["posting_leads"]))
+        except Exception as failure:
+            error = failure
+            LOG.warning("missing homepage resolution failed company_id=%s attempt=%s: %s",
+                        company_id, attempt, failure)
+    website = candidate.get("website_url") if error is None else None
+    retry_transient(
+        lambda: _publish_homepage_resolution(claim, candidate, website, evidence_at, checkable),
+        action=f"saving homepage for company {company_id}")
+    return True
+
+
+def _publish_homepage_resolution(claim: tuple[int, int, str], candidate: dict, website: str | None,
+                                 evidence_at: datetime | None, checkable: bool) -> None:
+    company_id, attempt, token = claim
     now = utcnow()
     with SessionLocal.begin() as session:
         company = session.scalar(select(Company).where(Company.id == company_id).with_for_update())
         if company is None:
-            return True
+            return
         lease = company.homepage_resolution_lease_until
         if lease is not None and lease.tzinfo is None:
             lease = lease.replace(tzinfo=timezone.utc)
         if (company.homepage_resolution_attempts != attempt or
                 company.homepage_resolution_token != token or lease is None or lease <= now):
-            return True
+            return
         company.homepage_resolution_lease_until = None
         company.homepage_resolution_token = None
-        website = candidate.get("website_url") if error is None else None
-        if website:
+        if company.website_url:
+            company.homepage_resolution_next_at = None
+        elif website:
             company.website_url = website
             if company.domain_match_method != "manual":
                 company.domain = candidate.get("domain")
                 company.domain_match_method = candidate.get("domain_match_method")
                 company.domain_evidence_url = candidate.get("domain_evidence_url")
             company.homepage_source_tags = None
+            company.posting_evidence_at = None
             company.homepage_resolution_next_at = None
             company.homepage_resolution_attempts = 0
-            refresh_company_rank(session, company, now)
+            refresh_company_rank(session, company, now, fresh_employer_evidence=evidence_at is not None)
             company.next_discovery_at = now
             source_changes.companies_changed(session, [company.id])
+        elif not checkable and evidence_at is not None:
+            company.homepage_resolution_attempts = attempt - 1
+            if company.posting_evidence_at == evidence_at:
+                company.posting_evidence_at = None
+                company.homepage_resolution_next_at = None
+            else:
+                company.homepage_resolution_next_at = now
         elif attempt < HOMEPAGE_RESOLUTION_MAX_ATTEMPTS:
             delay_days = 30 if (company.employee_count or 0) >= 250 else 90
             jitter = int.from_bytes(hashlib.sha256(
@@ -357,7 +413,6 @@ def _process_homepage_resolution(claim: tuple[int, int, str]) -> bool:
             company.homepage_resolution_next_at = now + timedelta(days=delay_days, seconds=jitter)
         else:
             company.homepage_resolution_next_at = None
-    return True
 
 
 def _job_locations(job_data: dict, old_locations: list[JobLocation]) -> list[dict]:
@@ -529,10 +584,7 @@ def _apply_board_jobs(session, feed: JobFeed, plans, omitted, company_address, c
             touched_jobs.add(job)
 
     for job in omitted:
-        job.missing_complete_scans += 1
-        if job.missing_complete_scans >= MISSING_COMPLETE_SCANS_TO_CLOSE:
-            job.is_active = False
-            job.closed_at = now
+        if record_missing_scan(job, now):
             closed_jobs.add(job)
             touched_jobs.add(job)
 

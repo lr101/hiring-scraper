@@ -84,6 +84,10 @@ class DiscoveryClaimCostTests(unittest.TestCase):
                             ELSE now() + (g % 60 + 1) * interval '1 day' END
                 FROM generate_series(CAST(:first AS integer), CAST(:last AS integer)) g
                 WHERE g % 3 = 0"""), {'first': first, 'last': last})
+            connection.execute(text("""
+                UPDATE companies SET posting_evidence_at = now()
+                WHERE source = 'cost-homepage' AND source_id::integer BETWEEN :first AND :last
+                  AND source_id::integer % 2 = 0"""), {'first': first, 'last': last})
         with cls.engine.connect().execution_options(isolation_level='AUTOCOMMIT') as connection:
             connection.execute(text('SET default_statistics_target = 1000'))
             for table in ('companies', 'discovery_job_companies', 'discovery_jobs'):
@@ -96,6 +100,10 @@ class DiscoveryClaimCostTests(unittest.TestCase):
         for name, sql in (('due window', discovery_worker._DUE_COMPANY_SQL),
                           ('country window', discovery_worker._COUNTRY_CAMPAIGN_SQL)):
             costs[name] = cls.buffers(sql, {'now': now, 'window': discovery_worker.CLAIM_WINDOW, 'limit': 16})
+        for queue, sql in discovery_worker._HOMEPAGE_QUEUES.items():
+            costs[f'homepage {queue}'] = cls.buffers(sql, {
+                'now': now, 'max_attempts': discovery_worker.HOMEPAGE_RESOLUTION_MAX_ATTEMPTS,
+                'window': discovery_worker.HOMEPAGE_CLAIM_WINDOW})
         statements = []
 
         def record(_connection, _cursor, statement, parameters, _context, many):

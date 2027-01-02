@@ -9,7 +9,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
 from hiring_scraper import onlyfy, successfactors
-from hiring_scraper.app import worker
+from hiring_scraper.app import applications, worker
 from hiring_scraper.app.feed_deduplication import canonical_feed_key
 from hiring_scraper.app.models import Company, Job, JobFeed, ScanRun, utcnow
 from hiring_scraper.ats import fetch_feed, identify, parse_feed
@@ -241,6 +241,7 @@ class DiscoveryTests(unittest.TestCase):
         self.assertIn(('html_jobs', 'parsed'), {(b['provider'], b['feed_state']) for b in result['boards']})
 
 
+@patch.object(applications, 'JOB_CLOSE_MIN_MISSING_HOURS', 0)
 class OnlyfyScanTests(unittest.TestCase):
     def test_descriptions_are_read_once_and_jobs_close_after_two_complete_reads(self):
         engine = pg.engine(self)

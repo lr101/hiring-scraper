@@ -25,6 +25,32 @@
       "latitude": 48.775846,
       "longitude": 9.182932,
       "location_precision": "city_centroid"
+    },
+    {
+      "id": "germantechjobs",
+      "name": "GermanTechJobs",
+      "provider": "germantechjobs",
+      "feed_url": "https://germantechjobs.de/rss",
+      "source_page_url": "https://germantechjobs.de/jobs/",
+      "website_url": "https://germantechjobs.de",
+      "category": "job_board_source",
+      "location_label": null,
+      "latitude": null,
+      "longitude": null,
+      "location_precision": null
+    },
+    {
+      "id": "arbeitnow",
+      "name": "Arbeitnow",
+      "provider": "arbeitnow",
+      "feed_url": "https://www.arbeitnow.com/api/job-board-api",
+      "source_page_url": "https://www.arbeitnow.com/jobs",
+      "website_url": "https://www.arbeitnow.com",
+      "category": "job_board_source",
+      "location_label": null,
+      "latitude": null,
+      "longitude": null,
+      "location_precision": null
     }
   ]
 }

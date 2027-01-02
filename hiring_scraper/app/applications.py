@@ -1,15 +1,17 @@
 import hashlib
 import json
+import os
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal, get_args
 
-from sqlalchemy import and_, case, func, select, update
+from sqlalchemy import and_, case, func, select, tuple_, update
 from sqlalchemy.dialects.postgresql import aggregate_order_by
+from sqlalchemy.orm import aliased
 
 from hiring_scraper.app.board_scope import expiry, vacancy_keys
 from hiring_scraper.app.models import (
-    Company, Job, JobApplication, JobFeed, JobLocation, JobVacancyGroup, JobVacancyIdentity, ProfileJobMatch,
+    AutoApplication, Company, Job, JobApplication, JobFeed, JobLocation, JobVacancyGroup, JobVacancyIdentity, ProfileJobMatch,
 )
 
 ApplicationStatus = Literal['new', 'open', 'in_gots_hand', 'not_interested', 'waiting_for_reply',
@@ -379,6 +381,41 @@ def vacancy_group_ids_for_jobs(session, job_ids):
 
 
 MISSING_COMPLETE_SCANS_TO_CLOSE = 2
+JOB_CLOSE_MIN_MISSING_HOURS = max(0.0, float(os.getenv('JOB_CLOSE_MIN_MISSING_HOURS') or 48))
+AUTO_APPLY_NEEDS_YOU = frozenset({'uncertain', 'needs_manual', 'awaiting_approval', 'failed'})
+
+
+def record_missing_scan(job, now) -> bool:
+    """Count a confirmed absence and close the job once it is missing often enough and long enough."""
+    if not job.missing_complete_scans or job.missing_since is None:
+        job.missing_since = now
+    job.missing_complete_scans += 1
+    missing_since = job.missing_since
+    if missing_since.tzinfo is None:
+        missing_since = missing_since.replace(tzinfo=timezone.utc)
+    if (job.missing_complete_scans < MISSING_COMPLETE_SCANS_TO_CLOSE
+            or now - missing_since < timedelta(hours=JOB_CLOSE_MIN_MISSING_HOURS)):
+        return False
+    job.is_active = False
+    job.closed_at = now
+    return True
+
+
+def removable_review_entry():
+    """Automatic To review entries the matcher may remove; auto-apply still needs the applicant for the others."""
+    own, member = aliased(JobVacancyGroup), aliased(JobVacancyGroup)
+    waiting = (AutoApplication.state.in_(sorted(AUTO_APPLY_NEEDS_YOU | {'sending'})),
+               AutoApplication.job_id.is_not(None))
+    needed = select(AutoApplication.profile_id, AutoApplication.job_id).where(*waiting).union(
+        select(AutoApplication.profile_id, member.job_id)
+        .join(own, own.job_id == AutoApplication.job_id)
+        .join(member, member.vacancy_group_id == own.vacancy_group_id)
+        .where(*waiting)
+    )
+    return and_(
+        JobApplication.status == 'new', JobApplication.auto_created.is_(True),
+        tuple_(JobApplication.profile_id, JobApplication.job_id).not_in(needed),
+    )
 
 
 def close_job_applications(session, job_ids, now):

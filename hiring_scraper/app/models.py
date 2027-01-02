@@ -39,6 +39,9 @@ class Company(Base):
         Index("ix_companies_homepage_resolution_due", "homepage_resolution_next_at", "id",
               postgresql_include=["homepage_resolution_attempts", "homepage_resolution_lease_until"],
               postgresql_where=text("website_url IS NULL AND homepage_source_tags IS NOT NULL")),
+        Index("ix_companies_posting_homepage_due", "homepage_resolution_next_at", "id",
+              postgresql_include=["homepage_resolution_attempts", "homepage_resolution_lease_until"],
+              postgresql_where=text("website_url IS NULL AND posting_evidence_at IS NOT NULL")),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -60,6 +63,7 @@ class Company(Base):
     irrelevant_checks: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text('0'))
     ranking_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     homepage_source_tags: Mapped[dict | None] = mapped_column(JSON)
+    posting_evidence_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     homepage_resolution_attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default=text("0"))
     homepage_resolution_next_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
     homepage_resolution_lease_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
@@ -301,6 +305,7 @@ class Job(Base):
     last_seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
     is_active: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
     missing_complete_scans: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
+    missing_since: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     closed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     source_content_hash: Mapped[str | None] = mapped_column(String(64), nullable=True, deferred=True)
 
@@ -381,7 +386,7 @@ class UserProfile(Base):
         matching_fields = {
             'skills', 'desired_roles', 'secondary_roles', 'work_styles',
             'employment_types', 'seniority_levels', 'experience_years',
-            'languages', 'language_levels', 'excluded_terms', 'skill_evidence',
+            'languages', 'language_levels', 'boosted_languages', 'excluded_terms', 'skill_evidence',
             'search_area', 'education', 'certifications', 'matching_defaults', 'duty_evidence',
         }
         preferences = {key: value for key, value in (self.preferences or {}).items()

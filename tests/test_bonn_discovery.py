@@ -239,7 +239,8 @@ class BonnRefreshTests(unittest.TestCase):
                 feed=JobFeed(company=company,provider='telekom',board_url='https://careers.telekom.com/de/jobs',
                     feed_url='https://careers.telekom.com/api/jobs-proxy/keyword_search?locale=de',status='incomplete')
                 old=Job(feed=feed,external_id='old',title='Old Engineer',url='https://careers.telekom.com/de/jobs/old',
-                    last_seen_at=utcnow()-timedelta(days=15),missing_complete_scans=1)
+                    last_seen_at=utcnow()-timedelta(days=15),missing_complete_scans=1,
+                    missing_since=utcnow()-timedelta(days=3))
                 session.add(old);session.flush()
                 scan=ScanRun(feed_id=feed.id,status='running')
                 session.add(scan);session.flush();feed_id,scan_id=feed.id,scan.id

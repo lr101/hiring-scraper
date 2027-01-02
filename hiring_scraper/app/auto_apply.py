@@ -25,7 +25,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from fastapi import HTTPException
 from sqlalchemy import and_, case, delete, func, not_, or_, select, text, tuple_
 from sqlalchemy.exc import IntegrityError
-from sqlalchemy.orm import Session, joinedload, selectinload
+from sqlalchemy.orm import Session, aliased, joinedload, selectinload
 
 from hiring_scraper.app import (
     application_documents_v2 as documents,
@@ -37,7 +37,7 @@ from hiring_scraper.app import (
     codex_runtime,
 )
 from hiring_scraper.app.application_deduplication import index_vacancy_identities
-from hiring_scraper.app.applications import canonical_application_states_for_jobs
+from hiring_scraper.app.applications import AUTO_APPLY_NEEDS_YOU, canonical_application_states_for_jobs
 from hiring_scraper.app.board_scope import canonical_vacancy_url, expiry, vacancy_keys
 from hiring_scraper.app.database import SessionLocal, dialect_insert
 from hiring_scraper.app.document_filenames import job_document_filename
@@ -1676,7 +1676,7 @@ def check_eligibility(
         return Eligibility(False, 'match_requires_verification', score=score)
     if score >= settings.manual_score:
         return Eligibility(False, 'very_fitting_manual', score=score)
-    if score < settings.min_score:
+    if min(score, int(explanation.get('fit_score', score))) < settings.min_score:
         return Eligibility(False, 'score_below_min', score=score)
     detected_lang, lang_detail = auto_preparation.posting_language_with_detail(job)
     if detected_lang == 'other':
@@ -4243,6 +4243,10 @@ def send_update_digest_once(
             ledger_job_ids |= job_ids
             if job is not None:
                 ledger_role_keys |= _digest_role_keys(job)
+            if (row.state in ('needs_manual', 'awaiting_approval', 'failed')
+                    and (job is None or not job.is_active or expiry(job)['expired'])):
+                row.notified_at, row.notify_skipped = claimed_at, True
+                continue
             if row.state == 'needs_manual' and row.reason == FORM_READY:
                 if (not job_ids or seen_form_ready_jobs & job_ids or _already_applied(session, row.profile_id, job_ids, job=job)
                         or session.scalar(select(AutoApplyNotifiedJob.job_id).where(
@@ -4508,7 +4512,35 @@ def retire_superseded_rows(session: Session, *, job_ids: set[int] | None = None)
 def retire_superseded_once(*, session_factory=None) -> int:
     factory = session_factory or SessionLocal
     with factory.begin() as session:
-        return retire_superseded_rows(session)
+        retired = retire_superseded_rows(session)
+        _restore_missing_reviews(session)
+        return retired
+
+
+def _restore_missing_reviews(session: Session) -> int:
+    """Put jobs that still need the applicant back in To review when their Journey entry is gone."""
+    settings = session.get(AutoApplySettings, 1)
+    if settings is None:
+        return 0
+    own, member = aliased(JobVacancyGroup), aliased(JobVacancyGroup)
+    tracked = select(1).where(JobApplication.profile_id == AutoApplication.profile_id, or_(
+        JobApplication.job_id == AutoApplication.job_id,
+        JobApplication.job_id.in_(
+            select(member.job_id).join(own, own.vacancy_group_id == member.vacancy_group_id)
+            .where(own.job_id == AutoApplication.job_id).correlate(AutoApplication)),
+    )).correlate(AutoApplication)
+    rows = session.scalars(
+        select(AutoApplication).join(Job, Job.id == AutoApplication.job_id)
+        .where(AutoApplication.state.in_(sorted(AUTO_APPLY_NEEDS_YOU)), AutoApplication.mode == settings.mode,
+               Job.is_active.is_(True), ~tracked.exists())
+        .order_by(AutoApplication.id.desc()).limit(SUPERSEDE_BATCH_SIZE)
+        .options(joinedload(AutoApplication.job))
+    ).all()
+    now = utcnow()
+    missing = [row for row in rows if not expiry(row.job)['expired']]
+    for row in missing:
+        ensure_job_in_review(session, row.profile_id, row.job_id, now)
+    return len(missing)
 
 
 def retire_superseded_for_job(session: Session, job_id: int, *, job: Job | None = None) -> int:
