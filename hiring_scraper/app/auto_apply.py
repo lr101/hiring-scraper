@@ -892,23 +892,39 @@ class ChannelResolution(NamedTuple):
     reason: str | None = None
 
 
-def _has_known_application_form(job: Job) -> bool:
+def _has_known_application_form(job: Job, *, resolved_url: str | None = None) -> bool:
+    from hiring_scraper.app import apply_urls
     from hiring_scraper.app.company_identity import is_application_system
 
-    apply_url = (job.raw_metadata or {}).get('apply_url')
+    apply_url = resolved_url or apply_urls.extract_external_apply_url(job.raw_metadata)
     if isinstance(apply_url, str) and apply_session.public_url(apply_url):
-        return True
+        if not apply_urls.is_arbeitsagentur_url(apply_url):
+            return True
     return bool(apply_session.public_url(job.url or '')) and is_application_system(job.url)
 
 
-def _resolve_channel_for_allowed(job: Job, allowed: set[str], smtp_configured: bool, *,
-                                 form_automation: bool = False) -> ChannelResolution:
+def _resolve_channel_for_allowed(
+    job: Job,
+    allowed: set[str],
+    smtp_configured: bool,
+    *,
+    form_automation: bool = False,
+    session: Session | None = None,
+    group_job_ids: set[int] | None = None,
+) -> ChannelResolution:
     """Prefer the website. Email is direct only when no form is known and Radius cannot check the site itself."""
-    apply_url = (job.raw_metadata or {}).get('apply_url') or job.url
+    from hiring_scraper.app import apply_urls
+
+    resolved_url, url_source = apply_urls.resolve_job_apply_url(job, session, group_job_ids=group_job_ids)
+    apply_url = resolved_url or job.url
     if is_linkedin_url(job.url) or is_linkedin_url(apply_url):
         return ChannelResolution(None, None, 'linkedin_excluded')
     website = 'form' in allowed and isinstance(apply_url, str) and apply_session.public_url(apply_url)
-    if website and (form_automation or _has_known_application_form(job)):
+    has_form = _has_known_application_form(
+        job,
+        resolved_url=apply_url if url_source in {'apply_url', 'external_source_url', 'vacancy_sibling'} else None,
+    )
+    if website and (form_automation or has_form):
         return ChannelResolution('form', apply_url)
     emails = application_emails(job)
     single_email = 'email' in allowed and len(emails) == 1
@@ -923,14 +939,33 @@ def _resolve_channel_for_allowed(job: Job, allowed: set[str], smtp_configured: b
     return ChannelResolution(None, None, 'ambiguous_channel')
 
 
-def resolve_channel(job: Job, settings: AutoApplySettings, smtp_configured: bool) -> ChannelResolution:
+def resolve_channel(
+    job: Job,
+    settings: AutoApplySettings,
+    smtp_configured: bool,
+    *,
+    session: Session | None = None,
+    group_job_ids: set[int] | None = None,
+) -> ChannelResolution:
     allowed = set(settings.channels or ())
-    resolved = _resolve_channel_for_allowed(job, allowed, smtp_configured,
-                                            form_automation=bool(settings.form_automation))
+    resolved = _resolve_channel_for_allowed(
+        job,
+        allowed,
+        smtp_configured,
+        form_automation=bool(settings.form_automation),
+        session=session,
+        group_job_ids=group_job_ids,
+    )
     if resolved.channel is not None or resolved.reason in ('linkedin_excluded', 'smtp_not_configured'):
         return resolved
     if allowed != {'email', 'form'}:
-        unrestricted = _resolve_channel_for_allowed(job, {'email', 'form'}, smtp_configured)
+        unrestricted = _resolve_channel_for_allowed(
+            job,
+            {'email', 'form'},
+            smtp_configured,
+            session=session,
+            group_job_ids=group_job_ids,
+        )
         if unrestricted.channel is not None or unrestricted.reason == 'smtp_not_configured':
             return ChannelResolution(None, None, 'channel_disabled')
     return resolved
@@ -1779,7 +1814,13 @@ def check_eligibility(
     ):
         return Eligibility(False, reason)
 
-    resolved = resolve_channel(job, settings, smtp_configured=mode != 'live' or smtp_config() is not None)
+    resolved = resolve_channel(
+        job,
+        settings,
+        smtp_configured=mode != 'live' or smtp_config() is not None,
+        session=session,
+        group_job_ids=job_ids,
+    )
     if resolved.channel is None:
         return Eligibility(False, resolved.reason, vacancy_key=vacancy_key, company_keys=c_keys, score=score)
     if mode == 'live' and (resolved.channel == 'email' or settings.form_automation):
@@ -5888,7 +5929,8 @@ def auto_application_json(
     )
     apply_url = _http_url_or_none(row.target)
     if apply_url is None and job is not None:
-        raw_apply = (job.raw_metadata or {}).get('apply_url') or job.url
+        from hiring_scraper.app import apply_urls
+        raw_apply = apply_urls.extract_external_apply_url(job.raw_metadata) or job.url
         apply_url = _http_url_or_none(raw_apply)
     payload: dict[str, Any] = {
         'id': row.id,

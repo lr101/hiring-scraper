@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSoc
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session, sessionmaker
 
-from hiring_scraper.app import apply_session, database
+from hiring_scraper.app import apply_session, apply_urls, database
 from hiring_scraper.app.database import get_session
 from hiring_scraper.app.models import Job
 from hiring_scraper.app.profile_facts import profile_data
@@ -46,6 +46,10 @@ class DirectEmailRequest(SessionEmailRequest):
 
 class ContactDiscoveryRequest(BaseModel):
     job_id: int
+
+
+class ApplyUrlSaveRequest(BaseModel):
+    url: str = Field(min_length=8, max_length=2000)
 
 
 def _session_factory(session: Session):
@@ -354,7 +358,7 @@ def start_session(profile_id: int, request: StartRequest, session: Session = Dep
     limit = auto_apply.company_application_limit(session, profile_id, job)
     if limit is not None:
         raise HTTPException(409, limit['message'])
-    url = request.url or (job.raw_metadata or {}).get('apply_url') or job.url
+    url = request.url or apply_urls.resolve_apply_url(job, session)
     if not isinstance(url, str) or not apply_session.public_url(url):
         raise HTTPException(422, 'This job has no public application link.')
     details = (profile.preferences or {}).get('application_details') or {}
@@ -424,9 +428,11 @@ def current_session(profile_id: int, job_id: int, session: Session = Depends(get
     filenames: dict[str, str] = {}
     document_labels: dict[str, str] = {}
     profile_fields: list[dict[str, str]] = []
+    resolved_apply_url: str | None = None
     job = auto_apply._load_job(session, job_id)
     if job is not None and isinstance(session, Session):
         profile = require_profile(profile_id, session)
+        resolved_apply_url = apply_urls.resolve_apply_url(job, session)
         details = (profile.preferences or {}).get('application_details') or {}
         name = ' '.join(part for part in (details.get('first_name'), details.get('last_name')) if part)
         inv = _document_inventory(session, profile, job)
@@ -486,7 +492,27 @@ def current_session(profile_id: int, job_id: int, session: Session = Depends(get
         'filenames': filenames,
         'document_labels': document_labels,
         'profile_fields': profile_fields,
+        'apply_url': resolved_apply_url,
     }
+
+
+@router.post('/profiles/{profile_id}/jobs/{job_id}/apply-url')
+def save_job_apply_url(
+    profile_id: int,
+    job_id: int,
+    request: ApplyUrlSaveRequest,
+    session: Session = Depends(get_session),
+):
+    require_profile(profile_id, session)
+    job = session.get(Job, job_id)
+    if job is None:
+        raise HTTPException(404, 'Job not found')
+    try:
+        saved = apply_urls.save_user_apply_url(session, job, request.url)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    session.commit()
+    return {'job_id': job.id, 'apply_url': saved, 'source': 'user_browser'}
 
 
 @router.post('/profiles/{profile_id}/apply-contact')
@@ -511,7 +537,8 @@ def discover_apply_contact(profile_id: int, request: ContactDiscoveryRequest, se
         description, raw_metadata=raw_metadata, language=language, recipient_email=email_from_job or '',
     )
     candidate_urls: list[str] = []
-    for raw_url in (raw_metadata.get('apply_url'), job.url):
+    resolved_url = apply_urls.resolve_apply_url(job, session)
+    for raw_url in (resolved_url, raw_metadata.get('apply_url'), job.url):
         if isinstance(raw_url, str) and apply_session.public_url(raw_url) and raw_url not in candidate_urls:
             candidate_urls.append(raw_url)
     session.rollback()

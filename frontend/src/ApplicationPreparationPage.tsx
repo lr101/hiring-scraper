@@ -30,7 +30,7 @@ type WorkspaceTab = 'cv' | 'letter' | 'apply' | 'email' | 'setup'
 const TAB_ORDER: readonly WorkspaceTab[] = ['cv', 'letter', 'apply', 'email', 'setup']
 const AUTOMATIC_DIRECTION = 'auto:title'
 type DirectionState = { options: { id: string; name: string }[]; choice: string | null; suggested: string | null }
-type Job = { id: number; title: string; company_name: string; url?: string; description?: string | null; expired?: boolean; is_active?: boolean }
+type Job = { id: number; title: string; company_name: string; url?: string; apply_url?: string | null; description?: string | null; expired?: boolean; is_active?: boolean }
 
 function message(reason: unknown) {
   return reason instanceof Error ? reason.message : 'Radius could not complete this request. Try again.'
@@ -70,7 +70,7 @@ export default function ApplicationPreparationPage({ jobId }: { jobId: number })
   const returnTo = applicationStartLink(jobId, profile?.id)
   const editHref = profile ? `/profile/${profile.id}/edit?return_to=${encodeURIComponent(returnTo)}#profile-cv` : '/profile/new'
 
-  const postingUrl = data?.job ? applicationPostingURL(data.job.url) : ''
+  const postingUrl = data?.job ? applicationPostingURL(data.job.apply_url || data.job.url) : ''
   const { href: backHref, label: backLabel, activeNav } = resolveApplyBackTarget({
     jobId,
     search: window.location.search,
@@ -379,7 +379,7 @@ function Preparation({ job, profile, editHref }: { job: Job; profile: Profile; e
   }, [flushCv, flushLetter, documentsUrl, query])
 
   const closed = job.expired || job.is_active === false
-  const postingUrl = applicationPostingURL(job.url)
+  const postingUrl = applicationPostingURL(job.apply_url || job.url)
   const baseDirty = baseBody !== (base?.document ?? null)
   const active = isActive(task)
   const hasDocuments = Boolean(cv.body || letter.body)

@@ -20,7 +20,7 @@ const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL ?? '').replace(/\/$/, ''
 
 export type JobLocation = { label: string; precision: string | null; city_election_result?: CityElectionResult | null }
 export type Job = {
-  id: number; title: string; url: string; company_id: number; company_name: string; company_name_is_employer?: boolean
+  id: number; title: string; url: string; apply_url?: string | null; company_id: number; company_name: string; company_name_is_employer?: boolean
   employer_company_id?: number | null
   company_domain: string | null; company_website: string | null; company_source_url: string | null
   provider: string; board_url: string | null; location_text: string | null
@@ -273,7 +273,7 @@ export default function JobPage({ job, profileId, onApplicationSaved, onEmailUpd
     autoApplicationChannel: autoApp?.channel,
     rawMetadata: job.raw_metadata,
     description: job.description,
-    hasPostingUrl: Boolean(job.url),
+    hasPostingUrl: Boolean(job.apply_url || job.url),
   })
   const docsReady = hasReadyDocuments(job.documents)
   const primaryApplyHref = withApplyTab(baseApplyHref, recommendedTab)
@@ -308,8 +308,8 @@ export default function JobPage({ job, profileId, onApplicationSaved, onEmailUpd
                 </a>
               )}
             </>}
-          <a className="job-page-secondary" href={job.url} target="_blank" rel="noreferrer" onClick={() => { void markOriginalPostOpened() }}>
-            Original post
+          <a className="job-page-secondary" href={job.apply_url || job.url} target="_blank" rel="noreferrer" onClick={() => { void markOriginalPostOpened() }}>
+            {job.apply_url && job.apply_url !== job.url ? 'Employer post' : 'Original post'}
             <svg viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M6 3.5H3.5v9h9V10M9 3.5h3.5V7M12.5 3.5 7 9" /></svg>
             <span className="visually-hidden"> (opens in a new tab)</span>
           </a>

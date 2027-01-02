@@ -98,6 +98,7 @@ type CurrentSessionResponse = {
   filenames?: Record<string, string>
   document_labels?: Record<string, string>
   profile_fields?: HandoffField[]
+  apply_url?: string | null
 }
 
 const STATE_LABEL: Record<Session['state'], string> = {
@@ -206,6 +207,7 @@ export default function ApplySessionPanel({
   const [downloadedDocs, setDownloadedDocs] = useState<Record<string, boolean>>({})
   const [handoffError, setHandoffError] = useState('')
   const [savedFilledFields, setSavedFilledFields] = useState<HandoffField[]>([])
+  const [resolvedApplyUrl, setResolvedApplyUrl] = useState<string | null>(null)
   const [initialDocs, setInitialDocs] = useState<{
     documents: string[]
     optionalDocuments: string[]
@@ -302,6 +304,7 @@ export default function ApplySessionPanel({
     setDownloadedDocs({})
     setHandoffError('')
     setSavedFilledFields([])
+    setResolvedApplyUrl(null)
     setSessionChecked(false)
   }, [profileId, jobId])
 
@@ -312,6 +315,7 @@ export default function ApplySessionPanel({
     ).then(result => {
       setCompanyLimit(result.company_limit?.blocked ? result.company_limit : null)
       setSmtpConfigured(Boolean(result.smtp_configured))
+      setResolvedApplyUrl(result.apply_url ?? null)
       setInitialDocs({
         documents: result.documents ?? [],
         optionalDocuments: result.optional_documents ?? [],
@@ -633,7 +637,7 @@ export default function ApplySessionPanel({
   const effectiveFilledFields = (session && !ended && session.filled_fields ? session.filled_fields : savedFilledFields) ?? []
   const effectiveProfileFields = (session && !ended && session.profile_fields?.length ? session.profile_fields : initialDocs.profileFields) ?? []
   const extraProfileFields = remainingProfileFields(effectiveProfileFields, effectiveFilledFields)
-  const handoffUrl = safeExternalUrl(session && !ended ? session.page_url : null) ?? safeExternalUrl(postingUrl)
+  const handoffUrl = safeExternalUrl(session && !ended ? session.page_url : null) ?? safeExternalUrl(resolvedApplyUrl) ?? safeExternalUrl(postingUrl)
   const captchaDetected = Boolean(
     session && !ended && hasCaptchaBlocker([...(session.needs_user ?? []), session.summary, session.message]),
   )

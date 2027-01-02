@@ -554,11 +554,13 @@ def _run_layout_repair(profile_id, request, progress, inputs, digest, photo):
 
 
 def run_prepare(profile_id, request, progress):
-    from hiring_scraper.app import application_pipeline as pipeline
+    from hiring_scraper.app import application_pipeline as pipeline, apply_urls
     job_id, language, mode = request['job_id'], request['language'], request.get('mode', 'full')
     with SessionLocal() as session:
         fields, _ = snapshot_inputs(session, profile_id, job_id, language, mode)
         photo = _photo(session, profile_id)
+        job_row = session.get(Job, job_id)
+        resolved_apply_url = apply_urls.resolve_apply_url(job_row, session) if job_row is not None else None
     inputs = _preparation_input(fields)
     digest = pipeline.input_digest(inputs)
     fetch_checkpoint_key = f'posting_fetch:{digest}'
@@ -568,7 +570,7 @@ def run_prepare(profile_id, request, progress):
         posting_fetch_info = restored_info
     if request.get('layout_repair'):
         return _run_layout_repair(profile_id, request, progress, inputs, digest, photo)
-    posting_url = str(inputs.job.get('url') or '').strip()
+    posting_url = str(resolved_apply_url or inputs.job.get('url') or '').strip()
     if restored_info is None and posting_url and not progress.cancelled():
         from hiring_scraper.app import contact_discovery
         from hiring_scraper.app.posting_fetch import (

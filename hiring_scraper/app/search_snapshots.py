@@ -420,8 +420,9 @@ def job_json(job: Job, *, include_description: bool = False) -> dict[str, Any]:
                   "country_code": location.country_code,
                   "city_election_result": municipality_vote_result(location.label, location.country_code)}
                  for location in job.locations]
+    from hiring_scraper.app.apply_urls import extract_external_apply_url
     data = {"id": job.id, "external_id": job.external_id, "title": job.title,
-            "url": job.url, "company_id": company.id,
+            "url": job.url, "apply_url": extract_external_apply_url(raw_metadata), "company_id": company.id,
             "employer_company_id": job.employer_company_id,
             "company_name": resolved_employer_name,
             "company_name_is_employer": bool(job.employer_company is not None or
