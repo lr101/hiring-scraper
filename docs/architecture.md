@@ -56,6 +56,19 @@ Several processes write to the same PostgreSQL database. Keep these rules when a
 
 - Bound browser slots per process and parser work per page. Treat truncated input as partial. On shutdown, stop claiming work and let expired leases recover unfinished tasks. Interactive Apply Prep and autonomous website Auto-apply share the bounded `agent-browser` CDP backend and per-session daemon teardown documented in [auto-apply](auto-apply.md#browser-automation-backend-agent-browser-over-cdp).
 
+## Websites of employers found in job postings
+
+Every posting that names an employer creates or reuses a company. An employer without a website is
+queued when one of its postings contains a company email or link, or when a web search key is set
+(`TAVILY_API_KEY` or `BRAVE_SEARCH_API_KEY`). The discovery worker then reads the employer's recent
+active postings (`hiring_scraper/app/employer_leads.py`) and checks each lead against the site itself. A domain
+found in a posting also counts when it resembles the company name and its own imprint names exactly that legal
+entity as operator. Two different verified domains leave the company unresolved. Recruitment-agency postings, free email
+providers, job boards and application systems are never used as leads.
+
+Once a website is saved, normal career discovery crawls it and registers its job feed. The worker
+alternates between these employers and mapped companies. It tries each company up to three times.
+
 ## Workday feeds
 
 `hiring_scraper/workday.py` reads a Workday board's public search, limited to Germany when the

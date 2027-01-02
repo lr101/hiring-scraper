@@ -16,6 +16,7 @@
 - Opt into dry-run application planning, email or website delivery, digest reminders, read-only sheet imports and employer reply tracking.
 - Filter paused applications by reason and mode, then re-evaluate the backlog after fixing a blocker. Radius can also shorten AI drafts to fix PDF layout problems.
 - Read Workday, softgarden, SuccessFactors and onlyfy job boards directly, with full job descriptions. SuccessFactors works for career sites on the employer's own domain.
+- Find the websites and job feeds of employers that are known only from job postings, such as those on Arbeitsagentur. Radius reads company emails and links in the posting and checks the site's imprint before using it.
 - Get an email as soon as the documents for a top match are ready.
 - Review missing job keywords that match your CV or profile, and allow grounded updates to the CV skills section during tailoring. Radius checks the wording again after AI edits and flags omissions for review.
 
