@@ -66,6 +66,13 @@ class GermanTechJobsParserTests(unittest.TestCase):
         self.assertEqual(jobs[0]['url'], 'https://germantechjobs.de/jobs/Acme-Dev')
         self.assertEqual(jobs[0]['date_posted'], '2027-01-01')
 
+    def test_only_a_plain_city_at_the_end_of_a_title_is_a_workplace(self):
+        for ending, expected in (('Berlin (m/w/d)', 'Berlin'), ('Weiden in der Oberpfalz', 'Weiden in der Oberpfalz'),
+                                 ('Essen, Trinken & Freizeit', None), ('Berlin, London', None), ('SAP', None)):
+            with self.subTest(ending=ending):
+                job = germantechjobs.parse_feed(rss(('x', f'Developer - {ending} @ Acme [1 €]')))['jobs'][0]
+                self.assertEqual(job.get('location'), expected)
+
     def test_unusable_items_are_skipped_but_an_unknown_format_is_an_error(self):
         foreign = rss(('Acme', 'Developer @ Acme [1 €]')).replace(b'</channel>', (
             b'<item><title>Ad @ Other [1]</title><link>https://ads.example/jobs/x</link></item></channel>'))
@@ -101,10 +108,11 @@ class ArbeitnowTests(unittest.TestCase):
 
     def test_only_known_german_workplaces_are_kept(self):
         for label in ('Munich', 'München, Bayern, Deutschland', 'Walldorf', 'Berlin Office (Hybrid)', 'Germany Remote',
-                      'Darmstadt, DE'):
+                      'Darmstadt, DE', '10115 Berlin', 'Berlin / München', 'Kehl, Baden-Württemberg', 'Frankfurt a.M.',
+                      'Freiburg i. Br.', 'Eschborn bei Frankfurt', 'Bayern', 'Deutschlandweit'):
             with self.subTest(label=label):
                 self.assertTrue(places.is_german_workplace(label))
-        for label in ('London', 'Amsterdam', 'Zurich', 'Paris, France', 'Vienna', 'Homeoffice', 'Remote (EU)', ''):
+        for label in ('London', 'Amsterdam', 'Zurich', 'Paris, France', 'Vienna', 'Salzburg', 'Berlin, NH', 'Homeoffice', 'Remote (EU)', ''):
             with self.subTest(label=label):
                 self.assertFalse(places.is_german_workplace(label))
 

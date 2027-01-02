@@ -72,18 +72,30 @@ def is_municipality(value: str) -> bool:
     return bool(key) and key in _municipalities()
 
 
-_WORKPLACE_NOISE_RE = re.compile(r'\([^)]*\)|\b(?:office|büro|hq|headquarters|hybrid|remote|onsite)\b', re.I)
+_WORKPLACE_NOISE_RE = re.compile(
+    r'\([^)]*\)|\b\d{5}\b|\ba\.\s?M\.|\bi\.\s?Br\.|\b(?:office|büro|hq|headquarters|hybrid|remote|onsite)\b', re.I)
+_WORKPLACE_PART_RE = re.compile(r'[,;/|]|\bbei\b')
+_REGION_CODE_RE = re.compile(r',\s*(?!DE\b)[A-Z]{2}$')
+_LARGER_FOREIGN_CITIES = frozenset({'bergen', 'groningen', 'krakow', 'linz', 'salzburg'})
+_GERMAN_AREAS = frozenset({'bavaria', 'bundesweit', 'deutschlandweit', 'nrw'})
 
 
 def is_german_workplace(label: str) -> bool:
-    """Whether a workplace label positively names Germany or a German municipality."""
+    """Whether a workplace label positively names Germany, or starts with a German municipality or state."""
     from hiring_scraper.app.board_scope import location_text_countries, resolve_german_city_centroid
+    from hiring_scraper.geography import GERMAN_STATES
 
     countries = location_text_countries(label)
     if countries:
         return 'DE' in countries
-    city = ' '.join(_WORKPLACE_NOISE_RE.sub(' ', label).split()).strip(' ,-–/')
-    return bool(city) and (resolve_german_city_centroid(city) is not None or is_municipality(city))
+    if _REGION_CODE_RE.search(label.strip()):
+        return False
+    place = ' '.join(_WORKPLACE_PART_RE.split(_WORKPLACE_NOISE_RE.sub(' ', label))[0].split()).strip(' -–')
+    key = place.casefold()
+    if not place or key in _LARGER_FOREIGN_CITIES:
+        return False
+    return (key in _GERMAN_AREAS or key in {state.casefold() for state in GERMAN_STATES} or is_municipality(place) or
+            resolve_german_city_centroid(place) is not None)
 
 
 def _country(value: str, *, codes: bool) -> str | None:
