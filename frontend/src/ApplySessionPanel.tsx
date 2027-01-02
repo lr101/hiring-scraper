@@ -62,6 +62,19 @@ type ContactDiscoveryResponse = {
   salutation: string | null
   source: string | null
 }
+type DraftedFormAnswer = {
+  id: string
+  label: string
+  value: string
+  status: 'answered' | 'needs_user'
+  reason?: string
+  tone?: string
+}
+type FormAnswersResponse = {
+  job_id: number
+  tone: string
+  answers: DraftedFormAnswer[]
+}
 type Session = {
   id: string
   state: 'starting' | 'ready' | 'filling' | 'review' | 'user' | 'failed' | 'closed'
@@ -208,6 +221,11 @@ export default function ApplySessionPanel({
   const [handoffError, setHandoffError] = useState('')
   const [savedFilledFields, setSavedFilledFields] = useState<HandoffField[]>([])
   const [resolvedApplyUrl, setResolvedApplyUrl] = useState<string | null>(null)
+  const [customQuestion, setCustomQuestion] = useState('')
+  const [customHint, setCustomHint] = useState('')
+  const [draftingAnswer, setDraftingAnswer] = useState(false)
+  const [draftAnswerError, setDraftAnswerError] = useState('')
+  const [draftedAnswers, setDraftedAnswers] = useState<DraftedFormAnswer[]>([])
   const [initialDocs, setInitialDocs] = useState<{
     documents: string[]
     optionalDocuments: string[]
@@ -305,6 +323,10 @@ export default function ApplySessionPanel({
     setHandoffError('')
     setSavedFilledFields([])
     setResolvedApplyUrl(null)
+    setCustomQuestion('')
+    setCustomHint('')
+    setDraftAnswerError('')
+    setDraftedAnswers([])
     setSessionChecked(false)
   }, [profileId, jobId])
 
@@ -736,6 +758,38 @@ export default function ApplySessionPanel({
     return `${API}/api/v1/profiles/${profileId}/apply-documents/${encodeURIComponent(key)}?job_id=${jobId}`
   }
 
+  async function draftCustomQuestion(event: React.FormEvent) {
+    event.preventDefault()
+    const label = customQuestion.trim()
+    if (!label || draftingAnswer) return
+    setDraftAnswerError('')
+    setDraftingAnswer(true)
+    try {
+      const result = await applicationRequest<FormAnswersResponse>(
+        `${API}/api/v1/profiles/${profileId}/jobs/${jobId}/form-answers`,
+        jsonRequest('POST', {
+          questions: [{
+            id: `custom_${Date.now()}`,
+            label,
+            field_type: 'textarea',
+            hint: customHint.trim(),
+          }],
+          page_url: handoffUrl,
+          has_cover_letter_upload: availableDocuments.includes('cover_letter') || pendingHandoffDocuments.includes('cover_letter'),
+        }),
+      )
+      if (result.answers?.length) {
+        setDraftedAnswers(current => [...result.answers, ...current].slice(0, 12))
+        setCustomQuestion('')
+        setCustomHint('')
+      }
+    } catch (reason) {
+      setDraftAnswerError(message(reason))
+    } finally {
+      setDraftingAnswer(false)
+    }
+  }
+
   function renderHandoffField(item: HandoffField) {
     const copiedNow = handoffCopiedKey === item.key
     const usedBefore = Boolean(handoffUsedKeys[item.key])
@@ -876,6 +930,55 @@ export default function ApplySessionPanel({
     </div>)}
 
     {handoffError && <p className="preparation-error" role="alert">{handoffError}</p>}
+
+    <div className="apply-handoff-section apply-custom-question">
+      <div className="apply-handoff-section-head">
+        <span>Answer an extra form question</span>
+        <span className="apply-handoff-hint">Grounded in your profile</span>
+      </div>
+      <form className="apply-custom-question-form" onSubmit={event => void draftCustomQuestion(event)}>
+        <input
+          type="text"
+          value={customQuestion}
+          maxLength={300}
+          disabled={!connected || draftingAnswer}
+          placeholder='Paste a form prompt, e.g. "Erzähl uns bitte etwas von dir"'
+          onChange={event => setCustomQuestion(event.target.value)}
+        />
+        <div className="apply-custom-question-row">
+          <input
+            type="text"
+            value={customHint}
+            maxLength={500}
+            disabled={!connected || draftingAnswer}
+            placeholder="Optional note, e.g. friendly & personal, refer to cover letter for jobs"
+            onChange={event => setCustomHint(event.target.value)}
+          />
+          <button
+            type="submit"
+            className="apply-ghost-btn"
+            disabled={!connected || draftingAnswer || !customQuestion.trim()}
+          >
+            {draftingAnswer ? 'Drafting…' : 'Draft answer'}
+          </button>
+        </div>
+      </form>
+      {!connected && <p className="finish-help">Connect your AI provider in Settings to draft custom form answers.</p>}
+      {draftAnswerError && <p className="preparation-error" role="alert">{draftAnswerError}</p>}
+      {draftedAnswers.length > 0 && <div className="apply-handoff-list apply-custom-answers-list">
+        {draftedAnswers.map(item => (
+          item.status === 'answered' && item.value
+            ? renderHandoffField({ key: `draft:${item.id}`, label: item.label, value: item.value })
+            : <div key={`draft:${item.id}`} className="apply-handoff-field is-needs-user">
+              <span className="apply-handoff-field-body">
+                <span className="apply-handoff-field-label">{item.label}</span>
+                <span className="apply-handoff-field-value">{item.reason || 'Needs your direct input.'}</span>
+              </span>
+              <span className="apply-handoff-field-action">Needs you</span>
+            </div>
+        ))}
+      </div>}
+    </div>
   </section> : null
 
   async function copyEmailField(field: 'to' | 'subject' | 'body', value: string) {

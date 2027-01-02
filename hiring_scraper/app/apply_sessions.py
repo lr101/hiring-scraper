@@ -9,7 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, WebSoc
 from pydantic import BaseModel, Field, ValidationError
 from sqlalchemy.orm import Session, sessionmaker
 
-from hiring_scraper.app import apply_session, apply_urls, database
+from hiring_scraper.app import apply_session, apply_urls, database, form_questions
 from hiring_scraper.app.database import get_session
 from hiring_scraper.app.models import Job
 from hiring_scraper.app.profile_facts import profile_data
@@ -50,6 +50,25 @@ class ContactDiscoveryRequest(BaseModel):
 
 class ApplyUrlSaveRequest(BaseModel):
     url: str = Field(min_length=8, max_length=2000)
+
+
+class FormQuestionItem(BaseModel):
+    id: str | None = Field(default=None, max_length=80)
+    label: str = Field(default='', max_length=300)
+    field_type: str = Field(default='textarea', max_length=30)
+    placeholder: str = Field(default='', max_length=240)
+    help_text: str = Field(default='', max_length=500)
+    options: list[str] = Field(default_factory=list, max_length=40)
+    max_length: int | None = Field(default=None, ge=1, le=4000)
+    required: bool = False
+    hint: str = Field(default='', max_length=500)
+
+
+class FormAnswersRequest(BaseModel):
+    questions: list[FormQuestionItem] = Field(min_length=1, max_length=form_questions.MAX_QUESTIONS)
+    page_url: str | None = Field(default=None, max_length=2000)
+    page_tone: str = Field(default='auto', max_length=16)
+    has_cover_letter_upload: bool = True
 
 
 def _session_factory(session: Session):
@@ -513,6 +532,52 @@ def save_job_apply_url(
         raise HTTPException(422, str(error)) from None
     session.commit()
     return {'job_id': job.id, 'apply_url': saved, 'source': 'user_browser'}
+
+
+@router.post('/profiles/{profile_id}/jobs/{job_id}/form-answers')
+def generate_form_answers(
+    profile_id: int,
+    job_id: int,
+    request: FormAnswersRequest,
+    session: Session = Depends(get_session),
+):
+    from hiring_scraper.app import auto_apply, codex_runtime
+
+    profile = require_profile(profile_id, session)
+    job = auto_apply._load_job(session, job_id)
+    if job is None:
+        raise HTTPException(404, 'Job not found')
+    raw_questions = [item.model_dump() for item in request.questions]
+    try:
+        sanitized = form_questions.sanitize_questions(raw_questions)
+    except ValueError as error:
+        raise HTTPException(422, str(error)) from None
+    needs_ai = any(not form_questions.is_restricted_question(q) for q in sanitized)
+    if needs_ai:
+        state = codex_runtime.status()
+        if not state['enabled']:
+            label = state.get('label') or 'your AI provider'
+            raise HTTPException(503, f'Connect {label} in Radius settings before drafting form answers.')
+    inv = _document_inventory(session, profile, job)
+    cv_summary = _tailored_cv_text(session, profile_id, job.id)
+    context = form_questions.build_form_answer_context(
+        session,
+        profile,
+        job,
+        language=inv['language'],
+        cv_text=cv_summary,
+        letter_text=inv['letter'],
+    )
+    resolved_url = request.page_url or apply_urls.resolve_apply_url(job, session)
+    session.rollback()
+    result = form_questions.answer_form_questions(
+        context,
+        raw_questions,
+        page_url=resolved_url,
+        page_tone=request.page_tone,
+        has_cover_letter_upload=request.has_cover_letter_upload,
+    )
+    return {'job_id': job.id, **result}
 
 
 @router.post('/profiles/{profile_id}/apply-contact')
