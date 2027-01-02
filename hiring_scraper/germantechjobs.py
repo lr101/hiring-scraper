@@ -6,6 +6,7 @@ import re
 import xml.etree.ElementTree as ET
 from email.utils import parsedate_to_datetime
 
+from . import places
 from .description import description_text
 
 FEED_URL = 'https://germantechjobs.de/rss'
@@ -34,10 +35,12 @@ def _city_in_title(title: str) -> str | None:
     return city if separator and resolve_german_city_centroid(city, 'DE') is not None else None
 
 
-def set_location(job: dict, city: str, source: str) -> None:
-    job['location'] = city
-    job['locations'] = [{'label': city, 'country_code': 'DE'}]
+def set_location(job: dict, city: str | None, source: str) -> None:
+    """Record the stated workplace. No city means the source was read and states none."""
     job['raw_metadata'] = {**job['raw_metadata'], 'location_source': source}
+    if city:
+        job['location'] = city
+        job['locations'] = [{'label': city, **({'country_code': 'DE'} if places.is_german_workplace(city) else {})}]
 
 
 def _parse_item(item: ET.Element) -> dict | None:
@@ -46,16 +49,16 @@ def _parse_item(item: ET.Element) -> dict | None:
     if url is None or named is None:
         return None
     job = {
-        'id': url.rpartition('/')[2][:255], 'title': named['title'], 'url': url,
+        'id': url.rpartition('/')[2][:255], 'title': named['title'][:1000], 'url': url,
         'description': description_text(item.findtext('description')),
-        'raw_metadata': {'source': 'germantechjobs', 'country_code': 'DE',
+        'raw_metadata': {'source': 'germantechjobs',
                          'hiring_organization': {'name': named['company'][:300]}},
     }
     if re.search(r'\d', named['salary']):
-        job['salary'] = named['salary']
+        job['salary'] = named['salary'][:500]
     try:
         job['date_posted'] = parsedate_to_datetime(item.findtext('pubDate') or '').date().isoformat()
-    except ValueError:
+    except (ValueError, OverflowError):
         pass
     if city := _city_in_title(named['title']):
         set_location(job, city, TITLE_LOCATION)
@@ -75,7 +78,7 @@ def parse_feed(body: bytes) -> dict:
 
 
 def parse_city(body: bytes) -> str | None:
-    """The workplace in a posting page's title, such as "Developer Job in Ulm | Company"."""
+    """The workplace in a posting page's title, such as "Developer Job in Ulm | Company", which may be "Remote"."""
     page_title = _PAGE_TITLE_RE.search(body.decode('utf-8', 'replace'))
     city = _PAGE_CITY_RE.fullmatch(_one_line(html.unescape(page_title[1]))) if page_title else None
-    return city[1] if city and city[1].casefold() not in {'remote', 'germany', 'deutschland'} else None
+    return city[1] if city else None

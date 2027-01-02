@@ -7,7 +7,7 @@ from unittest.mock import patch
 from sqlalchemy import select
 from sqlalchemy.orm import sessionmaker
 
-from hiring_scraper import arbeitnow, germantechjobs
+from hiring_scraper import arbeitnow, germantechjobs, places
 from hiring_scraper.app import worker
 from hiring_scraper.app.default_job_feeds import ensure_default_job_feeds
 from hiring_scraper.app.models import Company, Job, JobFeed, utcnow
@@ -74,9 +74,21 @@ class GermanTechJobsParserTests(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(ValueError):
                 germantechjobs.parse_feed(body)
 
+    def test_extreme_values_do_not_lose_other_postings(self):
+        body = rss(('Long', f'{"x" * 1001} @ Acme [{"1" * 501}]')).replace(b'Jan 2027', b'Jan 99999999999')
+        job = germantechjobs.parse_feed(body)['jobs'][0]
+        self.assertEqual((len(job['title']), len(job['salary'])), (1000, 500))
+        self.assertNotIn('date_posted', job)
+
+    def test_a_foreign_workplace_is_not_marked_as_german(self):
+        for city, country in (('Paris, France', None), ('Ulm', 'DE')):
+            job = {'raw_metadata': {}}
+            germantechjobs.set_location(job, city, germantechjobs.PAGE_LOCATION)
+            self.assertEqual(job['locations'][0].get('country_code'), country)
+
     def test_the_posting_page_states_the_workplace(self):
         for title, city, expected in (('Job in Transit Planner', 'Ulm', 'Ulm'), ('Dev', 'Frankfurt am Main', 'Frankfurt am Main'),
-                                      ('Dev', 'Remote', None)):
+                                      ('Dev', 'Remote', 'Remote')):
             self.assertEqual(germantechjobs.parse_city(posting_page(title, city, 'Acme &amp; Co')), expected)
         self.assertIsNone(germantechjobs.parse_city(b'<title>GermanTechJobs</title>'))
 
@@ -91,10 +103,10 @@ class ArbeitnowTests(unittest.TestCase):
         for label in ('Munich', 'München, Bayern, Deutschland', 'Walldorf', 'Berlin Office (Hybrid)', 'Germany Remote',
                       'Darmstadt, DE'):
             with self.subTest(label=label):
-                self.assertTrue(arbeitnow.german_workplace(label))
+                self.assertTrue(places.is_german_workplace(label))
         for label in ('London', 'Amsterdam', 'Zurich', 'Paris, France', 'Vienna', 'Homeoffice', 'Remote (EU)', ''):
             with self.subTest(label=label):
-                self.assertFalse(arbeitnow.german_workplace(label))
+                self.assertFalse(places.is_german_workplace(label))
 
     def test_foreign_sites_and_repeated_postings_are_left_out(self):
         metadata, client = self.read(
@@ -172,7 +184,7 @@ class BoardScanTests(unittest.TestCase):
         self.load_defaults()
         base = 'https://germantechjobs.de/jobs/'
         titles = {slug: f'Developer {slug}' for slug in 'abc'}
-        pages = {base + slug: posting_page(titles[slug], 'Ulm', 'Acme GmbH') for slug in 'ab'}
+        pages = {**{base + slug: posting_page(titles[slug], 'Ulm', 'Acme GmbH') for slug in 'ab'}, base + 'c': 500}
 
         def read(slugs, **options):
             feed = rss(*((slug, f'{titles[slug]} @ Acme GmbH [50.000 €]') for slug in slugs), **options)
@@ -190,6 +202,31 @@ class BoardScanTests(unittest.TestCase):
         self.assertEqual({job.date_posted for job in jobs.values()}, {'2027-01-01'})
         _, jobs = read('a')
         self.assertTrue(all(job.is_active for job in jobs.values()))
+
+    def test_new_postings_are_added_in_batches_and_the_feed_is_asked_again_until_done(self):
+        self.load_defaults()
+        base = 'https://germantechjobs.de/jobs/'
+        feed = rss(*((slug, f'Developer {slug} @ Acme GmbH [1 €]') for slug in 'abc'))
+        bodies = {germantechjobs.FEED_URL: feed, base + 'a': posting_page('Developer a', 'Remote', 'Acme GmbH'),
+                  base + 'c': posting_page('Developer c', 'Paris, France', 'Acme GmbH')}
+        sent = []
+
+        def get_feed(client, url, headers=None):
+            sent.append(headers)
+            metadata, body = client.get(url)
+            return {**metadata, 'etag': 'v1'}, body
+
+        with (patch.object(worker, 'NEW_BOARD_POSTINGS_PER_SCAN', 2), patch.object(BoardClient, 'get_feed', get_feed)):
+            requests, jobs = self.scan('germantechjobs', bodies)
+            self.assertEqual((set(jobs), len(requests)), ({'a', 'b'}, 3))
+            requests, jobs = self.scan('germantechjobs', bodies)
+            self.assertNotIn(base + 'a', requests)
+            self.assertNotIn(base + 'b', requests)
+            self.scan('germantechjobs', bodies)
+        self.assertEqual(sent, [None, None, {'If-None-Match': 'v1'}])
+        self.assertTrue(jobs['a'].is_remote)
+        self.assertIsNone(jobs['b'].location_text)
+        self.assertNotIn('c', jobs)
 
     def test_named_employers_are_queued_for_their_own_website(self):
         self.load_defaults()

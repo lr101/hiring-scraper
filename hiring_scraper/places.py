@@ -72,6 +72,20 @@ def is_municipality(value: str) -> bool:
     return bool(key) and key in _municipalities()
 
 
+_WORKPLACE_NOISE_RE = re.compile(r'\([^)]*\)|\b(?:office|büro|hq|headquarters|hybrid|remote|onsite)\b', re.I)
+
+
+def is_german_workplace(label: str) -> bool:
+    """Whether a workplace label positively names Germany or a German municipality."""
+    from hiring_scraper.app.board_scope import location_text_countries, resolve_german_city_centroid
+
+    countries = location_text_countries(label)
+    if countries:
+        return 'DE' in countries
+    city = ' '.join(_WORKPLACE_NOISE_RE.sub(' ', label).split()).strip(' ,-–/')
+    return bool(city) and (resolve_german_city_centroid(city) is not None or is_municipality(city))
+
+
 def _country(value: str, *, codes: bool) -> str | None:
     key = normalize(value)
     if key in _GERMANY_LABELS and (codes or len(key) > 3):

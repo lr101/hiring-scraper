@@ -12,18 +12,7 @@ FEED_URL = 'https://www.arbeitnow.com/api/job-board-api'
 PAGE_LIMIT = 10
 GERMAN_SITE = 'https://www.arbeitnow.com/'
 _POSTING_URL_RE = re.compile(r'https://www\.arbeitnow\.(?:com|co\.uk|[a-z]{2})/jobs/\S+')
-_WORKPLACE_NOISE_RE = re.compile(r'\([^)]*\)|\b(?:office|büro|hq|headquarters|hybrid|remote|onsite)\b', re.I)
 _EMPLOYMENT_RE = re.compile(r'full.?time|vollzeit|part.?time|teilzeit|intern|prakti|student|ausbildung|freelance', re.I)
-
-
-def german_workplace(label: str) -> bool:
-    from .app.board_scope import location_text_countries, resolve_german_city_centroid
-
-    countries = location_text_countries(label)
-    if countries:
-        return 'DE' in countries
-    city = ' '.join(_WORKPLACE_NOISE_RE.sub(' ', label).split()).strip(' ,-–/')
-    return bool(city) and (resolve_german_city_centroid(city) is not None or places.is_municipality(city))
 
 
 def _parse_row(row: dict) -> dict | None:
@@ -34,7 +23,7 @@ def _parse_row(row: dict) -> dict | None:
         return None
     location = row.get('location') if isinstance(row.get('location'), str) else ''
     job = {
-        'id': values['slug'][:255], 'title': ' '.join(values['title'].split()), 'url': values['url'],
+        'id': values['slug'][:255], 'title': ' '.join(values['title'].split())[:1000], 'url': values['url'],
         'description': description_text(row.get('description')), 'is_remote': row.get('remote') is True,
         'location': ' '.join(location.split())[:300],
         'raw_metadata': {'source': 'arbeitnow', 'hiring_organization': {'name': values['company_name'].strip()[:300]}},
@@ -50,7 +39,7 @@ def _parse_row(row: dict) -> dict | None:
 
 def parse_page(body: bytes) -> tuple[list[dict], bool]:
     """Every posting on one page, including those of sister sites abroad, and whether another page follows."""
-    page = json.loads(body)
+    page = json.loads(body.replace(rb'\u0000', b''))
     if not isinstance(page, dict) or not isinstance(page.get('data'), list) or not isinstance(page.get('links'), dict):
         raise ValueError('Expected an Arbeitnow job list')
     jobs = [job for row in page['data'] if isinstance(row, dict) and (job := _parse_row(row))]
@@ -87,7 +76,7 @@ def fetch_board(client, *, page_limit: int = PAGE_LIMIT, pace=None) -> tuple[dic
             if job['id'] in seen:
                 continue
             seen.add(job['id'])
-            if not job['url'].startswith(GERMAN_SITE) or not german_workplace(job['location']):
+            if not job['url'].startswith(GERMAN_SITE) or not places.is_german_workplace(job['location']):
                 pagination['outside_germany'] += 1
                 continue
             job['locations'] = [{'label': job['location'], 'country_code': 'DE'}]

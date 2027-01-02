@@ -61,6 +61,7 @@ IDLE_POLL_MAX_SECONDS = max(POLL_SECONDS, int(os.getenv("SCAN_IDLE_POLL_MAX_SECO
 NEW_HTML_FEED_PRIORITY_SECONDS = 300
 DETAILS_PER_SCAN = 15
 LOCATIONS_PER_SCAN = 100
+NEW_BOARD_POSTINGS_PER_SCAN = 500
 DETAIL_READERS = {"workday": workday, "onlyfy": onlyfy}
 GONE_CHECKS_PER_SCAN = 10
 OVERDUE_FEED_PRIORITY_SECONDS = 900
@@ -213,8 +214,13 @@ def _request(feed: JobFeed, search_scope: dict | None = None,
             parsed = parse_feed(feed.provider, body, feed.feed_url)
         except (ValueError, TypeError) as error:
             return {**metadata, "schema_error": str(error)}, body
-        _add_posting_locations(client, feed, parsed["jobs"])
+        finished = _limit_new_postings(feed, parsed)
+        finished = _add_posting_locations(client, feed, parsed["jobs"]) and finished
         metadata = {**metadata, "parsed_feed": parsed}
+        if not finished:
+            metadata.update(etag=None, last_modified=None)
+    if feed.provider == "arbeitnow" and metadata.get("parsed_feed"):
+        _limit_new_postings(feed, metadata["parsed_feed"])
     if paginated_html and (parsed := metadata.get("parsed_feed")) and (parsed["complete"] or parsed.get("windowed")):
         _find_gone_html_jobs(client, feed, parsed)
     if (feed.provider == "rss" and feed.company.source == "default_job_feed" and
@@ -305,8 +311,21 @@ def _add_posting_details(client: Client, feed: JobFeed, parsed: dict) -> None:
             gone.append(row.external_id)
 
 
-def _add_posting_locations(client: Client, feed: JobFeed, jobs: list[dict]) -> None:
-    """Keep the first date and known workplace of unchanged postings, then read a few missing workplaces."""
+def _limit_new_postings(feed: JobFeed, parsed: dict) -> bool:
+    """Leave all but the newest unknown postings to later scans, and say whether none were left."""
+    with SessionLocal() as session:
+        known = set(session.scalars(select(Job.external_id).where(Job.feed_id == feed.id)))
+    new = [job["id"] for job in parsed["jobs"] if job["id"] not in known]
+    later = set(new[NEW_BOARD_POSTINGS_PER_SCAN:])
+    parsed["jobs"] = [job for job in parsed["jobs"] if job["id"] not in later]
+    return not later
+
+
+def _add_posting_locations(client: Client, feed: JobFeed, jobs: list[dict]) -> bool:
+    """Keep what is known about unchanged postings, then read a few missing workplaces.
+
+    Returns whether every workplace has been read, so the caller can ask for the same feed again.
+    """
     with SessionLocal() as session:
         stored = {row.external_id: row for row in session.execute(select(
             Job.external_id, Job.title, Job.url, Job.date_posted, Job.location_text,
@@ -319,9 +338,9 @@ def _add_posting_locations(client: Client, feed: JobFeed, jobs: list[dict]) -> N
         if old is not None and (old.title, old.url) == (job["title"], job["url"]):
             if old.date_posted:
                 job["date_posted"] = old.date_posted
-            if old.location_source == germantechjobs.PAGE_LOCATION and old.location_text:
+            if old.location_source == germantechjobs.PAGE_LOCATION:
                 germantechjobs.set_location(job, old.location_text, germantechjobs.PAGE_LOCATION)
-        if not job.get("location"):
+        if "location_source" not in job["raw_metadata"]:
             missing.append(job)
     day = utcnow().date().isoformat()
 
@@ -335,9 +354,10 @@ def _add_posting_locations(client: Client, feed: JobFeed, jobs: list[dict]) -> N
         _pace_origin(job["url"])
         metadata, body = client.get(job["url"])
         if _source_refused(metadata):
-            return
-        if metadata.get("state") == "ok" and (city := germantechjobs.parse_city(body)):
-            germantechjobs.set_location(job, city, germantechjobs.PAGE_LOCATION)
+            return False
+        if metadata.get("state") == "ok" or metadata.get("status") in GONE_HTTP_STATUSES:
+            germantechjobs.set_location(job, germantechjobs.parse_city(body), germantechjobs.PAGE_LOCATION)
+    return all("location_source" in job["raw_metadata"] for job in missing)
 
 
 def _heartbeat_adapter_feed(feed: JobFeed, run_id: int | None) -> None:

@@ -98,12 +98,13 @@ Discovery recognises these sites on employer domains too, and drops the HTML pag
 
 `hiring_scraper/app/default_job_feeds.json` lists boards that every installation reads. Their postings name an
 employer, so the employer's own website and feed are looked up as described above. A board read is a window, so a
-posting that is no longer listed is not treated as closed.
+posting that is no longer listed is not treated as closed. A scan adds at most 500 new postings and leaves the rest
+to later scans, which bounds the ingestion transaction.
 
 - **GermanTechJobs** (`hiring_scraper/germantechjobs.py`): one RSS file of about 14 MB with the newest 2,000 postings,
   read up to 30 MB. Job, employer and salary come from the title. The feed states no workplace, so it is taken from a
   city at the end of the title or from the posting page, for at most 100 postings per scan. Unread postings count as
-  "workplace unknown". The feed renews its dates almost daily, so the first date seen is kept.
+  "workplace unknown". While some are unread, the feed's `ETag` is not stored, so the next scan continues. The feed renews its dates almost daily, so the first date seen is kept.
 - **Arbeitnow** (`hiring_scraper/arbeitnow.py`): the newest 10 pages of the public API. Sister sites abroad and
   postings without a recognisable German workplace are left out.
 
