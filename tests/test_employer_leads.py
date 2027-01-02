@@ -36,6 +36,17 @@ class EmployerLeadTests(unittest.TestCase):
         self.assertEqual(leads.emails, ('jobs@acme-pumpen.de',))
         self.assertEqual((leads.city, leads.postcode), ('Kehl', '77694'))
 
+    def test_german_punctuation_around_an_address_is_not_part_of_it(self):
+        for text in ('„www.acme-pumpen.de“', '»https://acme-pumpen.de«', '{www.acme-pumpen.de}', 'www.acme-pumpen.de…',
+                     'jobs@acme-pumpen.de.', 'jobs@acme-pumpen.de-Bitte', 'jobs@acme-pumpen.de_', 'Jobs@Acme-Pumpen.DE'):
+            with self.subTest(text=text):
+                self.assertEqual([url for _, url in employer_leads('Acme Pumpen GmbH', [posting(text)]).urls],
+                                 ['https://acme-pumpen.de/'])
+
+    def test_an_austrian_country_code_is_not_an_email_sign(self):
+        self.assertEqual(employer_leads('Acme GmbH', [posting('Standort: Wien (AT) www.acme.de')]).urls,
+                         (('posting_link', 'https://acme.de/'),))
+
     def test_shared_hosts_are_never_leads(self):
         text = ('acme@gmail.com max@web.de info@arbeitsagentur.de https://recruitingapp-5074.de.umantis.com/Jobs/1 '
                 'https://acme.dvinci.de/jobs https://acme.jobs.personio.de/job/1 https://www.youtube.com/acme '
@@ -80,6 +91,11 @@ class PostingLeadVerificationTests(unittest.TestCase):
         for name, domain, imprint in (
                 ('FairNetz GmbH', 'stadtwerke-reutlingen.de', 'Stadtwerke Reutlingen GmbH und FairNetz GmbH'),
                 ('Acme Pumpen GmbH', 'acme-pumpen.de', 'Acme Holding AG, Hafenweg 1, 20095 Hamburg'),
+                ('Acme Verwaltungs GmbH', 'acme-pumpen.de',
+                 'Acme Pumpen GmbH & Co. KG<br>Komplementärin:<br>Acme Verwaltungs GmbH'),
+                ('Stadtwerke Reutlingen Netz GmbH', 'stadtwerke-reutlingen.de', 'Stadtwerke Reutlingen GmbH'),
+                ('Klara Info GmbH', 'muster-portal.info', 'Muster Verlag GmbH<br>Hosting:<br>Klara Info GmbH'),
+                ('Henkel AG', 'henkel.de', 'Henkel AG & Co. KGaA'),
                 ('Acme Pumpen GmbH', 'acme-pumpen.de', 'Nord Acme Pumpen GmbH, 20095 Hamburg'),
                 ('Acme Pumpen GmbH', 'acme-pumpen.de', 'Acme Pumpen GmbH & Co. KG, 20095 Hamburg'),
                 ('Acme Pumpen GmbH', 'acme-pumpen.de',
@@ -87,9 +103,18 @@ class PostingLeadVerificationTests(unittest.TestCase):
             with self.subTest(imprint=imprint):
                 self.assertFalse(self.verify(name, domain, imprint)['accepted'])
 
+    def test_german_legal_forms_and_umlaut_domains_are_understood(self):
+        for name, domain, imprint in (
+                ('Henkel AG & Co. KGaA', 'henkel.de', 'Henkel AG und Co. KGaA'),
+                ('Volksbank Karlsruhe eG', 'volksbank-karlsruhe.de', 'Volksbank Karlsruhe eG'),
+                ('Müller & Söhne GmbH', 'mueller-soehne.de', 'Müller und Söhne GmbH'),
+                ('Bäckerei Müller GmbH', 'xn--bckerei-mller-bfb28a.de', 'Bäckerei Müller GmbH')):
+            with self.subTest(name=name):
+                self.assertTrue(self.verify(name, domain, imprint)['accepted'])
+
     def test_common_imprint_wording_may_precede_the_operator(self):
         for imprint in ('Angaben gemäß § 5 DDG: Acme Pumpen GmbH, 20095 Hamburg',
-                        'Diensteanbieter<br>Acme Pumpen GmbH'):
+                        '<h2>Acme Pumpen GmbH</h2>Hafenweg 1', 'Diensteanbieter<br>Acme Pumpen GmbH'):
             with self.subTest(imprint=imprint):
                 self.assertTrue(self.verify('Acme Pumpen GmbH', 'acme-pumpen.de', imprint)['accepted'])
 

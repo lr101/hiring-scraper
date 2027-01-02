@@ -11,10 +11,11 @@ from hiring_scraper.website_discovery import domain_names_company, public_url
 
 MAX_LEADS = 3
 MAX_TEXT_CHARS = 40_000
-_AT = re.compile(r' ?[\[({] ?(?:at|ät) ?[\])}] ?', re.I)
-_DOT = re.compile(r' ?[\[({] ?(?:dot|punkt) ?[\])}] ?', re.I)
-_EMAIL = re.compile(r'[\w.+-]{1,64}@[\w-]{1,63}(?:\.[\w-]{1,63}){1,4}')
-_LINK = re.compile(r'(?:https?://|\bwww\.)[^\s<>"\'()\[\]]{3,300}', re.I)
+_AT = re.compile(r'(?<=[\w.+-]) ?[\[({] ?(?:at|ät) ?[\])}] ?(?=\w)(?!www\.|https?:)', re.I)
+_DOT = re.compile(r'(?<=\w) ?[\[({] ?(?:dot|punkt) ?[\])}] ?(?=\w)', re.I)
+_LABEL = r'[^\W_](?:[\w-]{0,61}[^\W_])?'
+_EMAIL = re.compile(rf'[\w.+-]{{1,64}}@(?:{_LABEL}\.){{1,4}}[a-z]{{2,24}}(?![^\W_])', re.I)
+_LINK = re.compile(r'(?:https?://|\bwww\.)[^\s<>"\'()\[\]{}|~`„“”‚‘’«»‹›…–—]{3,300}', re.I)
 _TOWN = re.compile(r'(?P<city>[^,;]{2,80}),\s*(?P<postcode>\d{5})')
 
 

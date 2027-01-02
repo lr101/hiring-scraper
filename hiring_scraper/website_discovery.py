@@ -157,6 +157,7 @@ IMPRINT_LABELS = frozenset(phrase(
     'Inhalt der die das dieser diese Website Webseite Internetseite Seite Seiten ist im Sinne des Gesetzes Kontakt '
     'Adresse Company Provider Publisher Responsible').split())
 LEGAL_FORMS = {'gmbh', 'ag', 'kg', 'ug', 'gbr', 'ohg'}
+OPERATOR_FORMS = frozenset(LEGAL_FORMS | {'eg', 'ggmbh', 'kgaa', 'mbh', 'partg', 'se'})
 INDUSTRY_WORDS = GENERIC_NAME | {'metallbau', 'elektrotechnik', 'zimmerei', 'holzbau',
     'transporte', 'malerbetrieb', 'maler', 'stuckateurbetrieb', 'logistik', 'service',
     'digital', 'network', 'versicherung', 'versicherungen', 'unternehmen', 'werkstatt',
@@ -183,20 +184,26 @@ def _legal_match(candidate: dict, text: str) -> bool:
         _without_partner_and(' ' + name + ' ') in _without_partner_and(' ' + phrase(text) + ' '))
 
 
+def _entity_words(value: str) -> list[str]:
+    return [word for word in phrase(value).split() if word != 'und']
+
+
 def _imprint_names_employer(candidate: dict, doc: OwnerDocument, url: str) -> bool:
     """Whether the first legal entity an imprint names, its operator, is exactly this employer."""
     text = ' '.join(doc.text)
-    name = _without_partner_and(_legal_company_name(candidate)).split()
-    if (not set(name) & LEGAL_FORMS or not _compact_brand(candidate, url) or
+    name = _entity_words(_primary_name(candidate))
+    forms = [index for index, word in enumerate(name) if word in OPERATOR_FORMS]
+    if (not forms or not _compact_brand(candidate, url) or
             PARKED.search(text) or DIRECTORY.search(text)):
         return False
+    name = name[:forms[-1] + 1]
     for line in doc.lines:
-        words = _without_partner_and(phrase(line) + ' ').split()
-        if not set(words) & LEGAL_FORMS:
+        words = _entity_words(line)
+        if not set(words) & OPERATOR_FORMS:
             continue
         while words and words[0] in IMPRINT_LABELS and words[:len(name)] != name:
             words.pop(0)
-        return words[:len(name)] == name and not set(words[len(name):len(name) + 1]) & (LEGAL_FORMS | {'co'})
+        return words[:len(name)] == name and not set(words[len(name):len(name) + 1]) & (OPERATOR_FORMS | {'co'})
     return False
 
 
@@ -206,13 +213,22 @@ def _brand_tokens(candidate: dict) -> set[str]:
             if len(t) >= 4 or (len(t) >= 3 and (any(c.isdigit() for c in t) or t in acronyms))}
 
 
+def _readable_host(url: str) -> str:
+    hostname = host(url)
+    try:
+        return hostname.encode('ascii').decode('idna')
+    except UnicodeError:
+        return hostname
+
+
 def _compact_brand(candidate: dict, url: str) -> bool:
-    domain = ''.join(phrase(host(url)).split())
+    hostname = _readable_host(url)
+    domain = ''.join(phrase(hostname).split())
     variants = tokens(_primary_name(candidate).casefold().replace('ä', 'ae').replace('ö', 'oe').replace('ü', 'ue'))
     brands = _brand_tokens(candidate)
     return any(t in domain for t in brands | (variants - INDUSTRY_WORDS - tokens(_primary_name(candidate)))
                if len(t) >= 4 or (len(t) >= 3 and any(c.isdigit() for c in t))) or bool(
-                   brands & tokens(host(url)))
+                   brands & tokens(hostname))
 
 
 def domain_names_company(name: str, domain: str) -> bool:
@@ -323,6 +339,11 @@ def verify_lead(candidate: dict, url: str, client, method: str) -> dict:
             pending.append((2, home, False))
     legal = bool(set(phrase(_primary_name(candidate)).split()) & LEGAL_FORMS)
     imprints = [entry for entry in documents if entry[3]]
+    if method in POSTING_METHODS:
+        for final_url, _, owner, _ in imprints:
+            if _imprint_names_employer(candidate, owner, final_url):
+                return {**result, 'accepted': True, 'reason': 'verified_identity',
+                        'website_url': root(final_url), 'evidence_url': final_url}
     if legal and imprint_linked:
         if not imprints or any(not _legal_match(candidate, ' '.join(owner.text)) for _,_,owner,_ in imprints):
             return {**result, 'reason': 'owner_not_verified'}
@@ -331,9 +352,7 @@ def verify_lead(candidate: dict, url: str, client, method: str) -> dict:
         if DIRECTORY.search(' '.join(doc.text)):
             continue
         if (_identity(candidate, owner, final_url, method, url) or
-                _owner_identity(candidate, owner, final_url, headings) or
-                (is_imprint and method in POSTING_METHODS and
-                 _imprint_names_employer(candidate, owner, final_url))):
+                _owner_identity(candidate, owner, final_url, headings)):
             return {**result, 'accepted': True, 'reason': 'verified_identity',
                     'website_url': root(final_url), 'evidence_url': final_url}
     return result

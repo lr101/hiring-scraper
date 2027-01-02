@@ -162,11 +162,11 @@ class EmployerWebsiteQueueTests(unittest.TestCase):
             session.add_all(Company(source='openstreetmap', source_id=str(index), name=f'Map {index}',
                                     homepage_source_tags={'email': 'a@b.de'}, homepage_resolution_next_at=due)
                             for index in range(3))
-        employer = self.ingest(LEAD)
-        self.make_due(employer)
-        claimed = [discovery_worker._claim_due_homepage_resolution()[0] for _ in range(4)]
-        self.assertEqual(claimed[0], employer)
-        self.assertEqual(len(set(claimed)), 4)
+        employers_due = {self.ingest(LEAD), self.ingest('a@beta.de', external_id='2', name='Beta GmbH')}
+        for company_id in employers_due:
+            self.make_due(company_id)
+        claimed = [discovery_worker._claim_due_homepage_resolution()[0] in employers_due for _ in range(5)]
+        self.assertEqual(claimed, [True, False, True, False, False])
 
 
 if __name__ == '__main__':

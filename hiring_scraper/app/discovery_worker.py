@@ -398,7 +398,7 @@ def _publish_homepage_resolution(claim: tuple[int, int, str], candidate: dict, w
             refresh_company_rank(session, company, now, fresh_employer_evidence=evidence_at is not None)
             company.next_discovery_at = now
             source_changes.companies_changed(session, [company.id])
-        elif not checkable:
+        elif not checkable and evidence_at is not None:
             company.homepage_resolution_attempts = attempt - 1
             if company.posting_evidence_at == evidence_at:
                 company.posting_evidence_at = None
