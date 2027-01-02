@@ -118,13 +118,53 @@ def _identity(candidate: dict, doc: Document, url: str, method: str, lead_url: s
                 brand and bool(distinctive & title))
 
 
+INLINE_TAGS = frozenset({'a', 'abbr', 'b', 'bdi', 'em', 'font', 'i', 'mark', 'nobr', 'small', 'span', 'strong', 'sub',
+                         'sup', 'u', 'wbr'})
+PARTNERSHIP_TAIL = re.compile(r'\s*(?:&|\+|u\.|und\b|co\b)', re.I)
+
+
 class OwnerDocument(Document):
     def __init__(self):
         super().__init__()
         self.excluded = []
-        self.lines = []
+        self.line_parts = [[]]
+        self.branding_lines = set()
+
+    @property
+    def lines(self) -> list[str]:
+        """The visible body text as a reader sees it, one entry per block."""
+        lines = []
+        for parts in self.line_parts:
+            line = ' '.join(''.join(parts).split())
+            if lines and PARTNERSHIP_TAIL.match(line):
+                lines[-1] += ' ' + line
+            elif line:
+                lines.append(line)
+        return lines
+
+    def operator_lines(self) -> list[str]:
+        """Lines before credits and disclaimers, with headings that only repeat the page title last."""
+        lines = []
+        for line in self.lines:
+            if IMPRINT_CREDITS.match(line):
+                break
+            lines.append(line)
+        titles = {' '.join(title.split()) for title in self.title}
+        return sorted(lines, key=lambda line: line in titles and line in self.branding_lines)
+
+    def _break_line(self, tag):
+        if tag not in INLINE_TAGS and self.line_parts[-1]:
+            self.line_parts.append([])
+
+    def handle_data(self, data):
+        super().handle_data(data)
+        if not self.hidden and not self.in_title:
+            self.line_parts[-1].append(data)
+            if self.in_heading:
+                self.branding_lines.add(' '.join(data.split()))
 
     def handle_starttag(self, tag, attrs):
+        self._break_line(tag)
         attributes = dict(attrs)
         excluded = (tag in {'footer', 'nav', 'aside'} or
                     attributes.get('role') in {'contentinfo', 'navigation'} or
@@ -139,6 +179,7 @@ class OwnerDocument(Document):
             self.in_heading = True
 
     def handle_endtag(self, tag):
+        self._break_line(tag)
         super().handle_endtag(tag)
         if tag in {'h3', 'h4', 'h5', 'h6'}:
             self.in_heading = False
@@ -148,6 +189,8 @@ class OwnerDocument(Document):
                 self.hidden = max(0, self.hidden - 1)
 
 
+IMPRINT_CREDITS = re.compile(r'Haftung|Urheberrecht|Quellenangaben|Bildnachweis|Konzept\b|Gestaltung\b|Hosting|'
+                             r'Web-?design|Realisierung|Umsetzung|Technische Umsetzung|Design\b|Programmierung', re.I)
 IMPRINT = re.compile(r'impressum|imprint|legal.notice', re.I)
 DIRECTORY = re.compile(r'firma eintragen|unternehmen eintragen|firmenverzeichnis|branchenbuch|'
                        r'ist das dein unternehmen|business directory|company directory', re.I)
@@ -188,23 +231,26 @@ def _entity_words(value: str) -> list[str]:
     return [word for word in phrase(value).split() if word != 'und']
 
 
-def _imprint_names_employer(candidate: dict, doc: OwnerDocument, url: str) -> bool:
-    """Whether the first legal entity an imprint names, its operator, is exactly this employer."""
+def _imprint_names_employer(candidate: dict, doc: OwnerDocument, url: str) -> bool | None:
+    """Whether the first legal entity an imprint names, its operator, is exactly this employer.
+
+    None means the imprint does not settle it, so other evidence may.
+    """
     text = ' '.join(doc.text)
     name = _entity_words(_primary_name(candidate))
     forms = [index for index, word in enumerate(name) if word in OPERATOR_FORMS]
     if (not forms or not _compact_brand(candidate, url) or
             PARKED.search(text) or DIRECTORY.search(text)):
-        return False
+        return None
     name = name[:forms[-1] + 1]
-    for line in doc.lines:
+    for line in doc.operator_lines():
         words = _entity_words(line)
         if not set(words) & OPERATOR_FORMS:
             continue
         while words and words[0] in IMPRINT_LABELS and words[:len(name)] != name:
             words.pop(0)
         return words[:len(name)] == name and not set(words[len(name):len(name) + 1]) & (OPERATOR_FORMS | {'co'})
-    return False
+    return None
 
 
 def _brand_tokens(candidate: dict) -> set[str]:
@@ -222,7 +268,7 @@ def _readable_host(url: str) -> str:
 
 
 def _compact_brand(candidate: dict, url: str) -> bool:
-    hostname = _readable_host(url)
+    hostname = _readable_host(url).rpartition('.')[0]
     domain = ''.join(phrase(hostname).split())
     variants = tokens(_primary_name(candidate).casefold().replace('ä', 'ae').replace('ö', 'oe').replace('ü', 'ue'))
     brands = _brand_tokens(candidate)
@@ -317,7 +363,6 @@ def verify_lead(candidate: dict, url: str, client, method: str) -> dict:
             declaration = re.split(r'Haftung(?:sausschluss)?|Urheberrecht|Quellenangaben|'
                                    r'Konzept\s*(?:&|und)\s*Gestaltung',
                                    body_text, maxsplit=1, flags=re.I)[0]
-            owner.lines = [line for line in owner.text if line not in owner.title]
             for heading in owner.headings:
                 declaration = declaration.replace(heading, '', 1)
             owner.text = [declaration]
@@ -340,8 +385,12 @@ def verify_lead(candidate: dict, url: str, client, method: str) -> dict:
     legal = bool(set(phrase(_primary_name(candidate)).split()) & LEGAL_FORMS)
     imprints = [entry for entry in documents if entry[3]]
     if method in POSTING_METHODS:
-        for final_url, _, owner, _ in imprints:
-            if _imprint_names_employer(candidate, owner, final_url):
+        operators = {final_url: _imprint_names_employer(candidate, owner, final_url)
+                     for final_url, doc, owner, _ in imprints if not DIRECTORY.search(' '.join(doc.text))}
+        if False in operators.values():
+            return {**result, 'reason': 'owner_not_verified'}
+        for final_url, named in operators.items():
+            if named:
                 return {**result, 'accepted': True, 'reason': 'verified_identity',
                         'website_url': root(final_url), 'evidence_url': final_url}
     if legal and imprint_linked:

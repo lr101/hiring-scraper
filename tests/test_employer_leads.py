@@ -103,6 +103,44 @@ class PostingLeadVerificationTests(unittest.TestCase):
             with self.subTest(imprint=imprint):
                 self.assertFalse(self.verify(name, domain, imprint)['accepted'])
 
+    def test_inline_markup_and_line_breaks_do_not_shorten_the_operator(self):
+        for imprint in ('<strong>Acme Pumpen GmbH</strong> &amp; Co. KG', '<b>Acme Pumpen GmbH</b><br>&amp; Co. KG',
+                        '<span>Acme</span> <span>Pumpen GmbH</span><br>und Co. KG'):
+            with self.subTest(imprint=imprint):
+                self.assertFalse(self.verify('Acme Pumpen GmbH', 'acme.de', imprint)['accepted'])
+                self.assertTrue(self.verify('Acme Pumpen GmbH & Co. KG', 'acme.de', imprint)['accepted'])
+
+    def test_a_conflicting_operator_outweighs_branding_and_other_imprints(self):
+        branded = company_site('acme.de', 'Acme Pumpen GmbH & Co. KG', title='Acme Pumpen GmbH')
+        archived = company_site('acme.de', 'Acme Holding AG<br><a href="/impressum-archiv">Impressum Archiv</a>')
+        archived['https://acme.de/impressum-archiv'] = '<title>Impressum</title><p>Acme Pumpen GmbH</p>'
+        translated = company_site('acme.de', 'Acme Pumpen GmbH<br><a href="/imprint">Imprint</a>')
+        translated['https://acme.de/imprint'] = '<title>Imprint</title><p>Provider: Acme Pumpen GmbH</p>'
+        for pages, accepted in ((branded, False), (archived, False), (translated, True)):
+            with self.subTest(pages=pages):
+                self.assertEqual(verify_lead({'source_id': '1', 'name': 'Acme Pumpen GmbH', 'tags': {}},
+                                             'https://acme.de/', Site(pages), 'posting_email')['accepted'], accepted)
+
+    def test_credits_directories_and_top_level_domains_are_not_ownership(self):
+        for name, domain, imprint in (
+                ('Klara Info GmbH', 'mustermann-portal.info', 'Max Mustermann'),
+                ('Klara Info GmbH', 'mustermann-info.de',
+                 'Max Mustermann<h2>Konzept &amp; Gestaltung</h2>Klara Info GmbH'),
+                ('Acme Pumpen GmbH', 'acme.de', '<nav>Firma eintragen</nav><p>Acme Pumpen GmbH</p>'),
+                ('Klara Info GmbH', 'mustermann-portal.info', 'Klara Info GmbH')):
+            with self.subTest(domain=domain, imprint=imprint):
+                self.assertFalse(self.verify(name, domain, imprint)['accepted'])
+
+    def test_an_operator_that_equals_the_page_title_still_counts(self):
+        for body, accepted in (('<h1>Impressum</h1><p>Acme Pumpen GmbH</p>', True),
+                               ('<h1>Acme Pumpen GmbH</h1><p>Hafenweg 1</p>', True),
+                               ('<h1>Acme Pumpen GmbH</h1><p>Acme Holding AG</p>', False)):
+            pages = company_site('acme.de', '')
+            pages['https://acme.de/impressum'] = f'<title>Acme Pumpen GmbH</title>{body}'
+            with self.subTest(body=body):
+                self.assertEqual(verify_lead({'source_id': '1', 'name': 'Acme Pumpen GmbH', 'tags': {}},
+                                             'https://acme.de/', Site(pages), 'posting_email')['accepted'], accepted)
+
     def test_german_legal_forms_and_umlaut_domains_are_understood(self):
         for name, domain, imprint in (
                 ('Henkel AG & Co. KGaA', 'henkel.de', 'Henkel AG und Co. KGaA'),
