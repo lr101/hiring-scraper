@@ -567,6 +567,8 @@ def _build_explanation_pass(
         'pending': bool(result.get('pending', False)),
         'unscorable': bool(result.get('unscorable', False)),
     }
+    if result.get('fit_score') is not None:
+        explanation['fit_score'] = int(result['fit_score'])
     job_context = result.get('job_context')
     if isinstance(job_context, dict):
         explanation['job_context'] = {
@@ -702,6 +704,8 @@ def build_explanation(
         'unscorable': bool(result.get('unscorable', False)),
         'truncated': True,
     }
+    if result.get('fit_score') is not None:
+        minimal['fit_score'] = int(result['fit_score'])
     if stamp is not None:
         candidate = {**minimal, _STAMP_KEY: _json_safe(stamp)}
         if _encoded_size(candidate) <= max_bytes:
